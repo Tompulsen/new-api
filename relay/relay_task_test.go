@@ -1345,6 +1345,9 @@ func TestRelayTaskSubmitCCompatibleBillingAndRetryBoundary(t *testing.T) {
 	}{
 		{"mapped model and reserved upload", `{"id":"upstream-123","status":"queued","content_url":"https://private.example"}`, "", "", 1 << 30, 202, 2},
 		{"no funds prevents upload and generation", "", "insufficient_user_quota", "", 0, 0, 0},
+		{"reference upload rejected", "", "video_reference_upload_failed", "reference image upload failed (HTTP 503)", 1 << 30, 503, 1},
+		{"reference upload disconnected", "", "video_reference_upload_failed", "reference image upload failed", 1 << 30, -1, 1},
+		{"reference upload rejected after channel fallback", "", "video_reference_upload_failed", "reference image upload failed (HTTP 503)", 1 << 30, 503, 1},
 		{"ambiguous submission is not retried", `{"error":"private-provider https://private.example"}`, "fail_to_fetch_task", "Video submission failed (HTTP 502)", 1 << 30, 502, 2},
 		{"validation field and reason survive without echoed input", `{"detail":[{"loc":["body","resolution"],"type":"value_error","msg":"private-provider rejected sk-secret https://private.example","input":"data:image/png;base64,cHJpdmF0ZQ==","ctx":{"error":"private-provider"}}]}`, "fail_to_fetch_task", "Video submission failed (HTTP 422): resolution: invalid value (value_error)", 1 << 30, 422, 2},
 		{"missing field is actionable", `{"detail":[{"loc":["body","frame_rate"],"type":"missing","msg":"Field required"}]}`, "fail_to_fetch_task", "Video submission failed (HTTP 422): frame_rate: required field (missing)", 1 << 30, 422, 2},
@@ -1369,6 +1372,16 @@ func TestRelayTaskSubmitCCompatibleBillingAndRetryBoundary(t *testing.T) {
 				if r.URL.Path == "/v1/media/uploads" {
 					require.NoError(t, r.ParseMultipartForm(1<<20))
 					assert.Empty(t, r.MultipartForm.Value)
+					if tc.wantCode == "video_reference_upload_failed" {
+						if tc.status == -1 {
+							conn, _, err := w.(http.Hijacker).Hijack()
+							require.NoError(t, err)
+							require.NoError(t, conn.Close())
+						} else {
+							w.WriteHeader(tc.status)
+						}
+						return
+					}
 					w.WriteHeader(http.StatusCreated)
 					_, _ = w.Write([]byte(`{"media_id":"med_reference"}`))
 					return
@@ -1407,12 +1420,36 @@ func TestRelayTaskSubmitCCompatibleBillingAndRetryBoundary(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
 			info.OriginModelName, info.UserGroup, info.UsingGroup = "client-video", "default", "default"
 			info.Billing = billing
+			service.AppendUsedChannel(c, 1)
+			if tc.name == "reference upload rejected after channel fallback" {
+				service.AppendUsedChannel(c, 2)
+			}
 			result, taskErr := RelayTaskSubmit(c, info)
 			assert.Equal(t, tc.wantRequests, requests)
 			if tc.wantCode != "" {
 				require.NotNil(t, taskErr)
 				assert.Equal(t, tc.wantCode, taskErr.Code)
+				if tc.wantCode == "video_reference_upload_failed" {
+					assert.Equal(t, http.StatusBadGateway, taskErr.StatusCode)
+					assert.Equal(t, tc.wantMessage, taskErr.Message)
+					details := dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "transport"}
+					if tc.name != "reference upload rejected after channel fallback" {
+						details.GenerationSubmitted = common.GetPointer(false)
+					}
+					if tc.status > 0 {
+						details.Reason, details.UpstreamStatus = "upstream_http", tc.status
+					}
+					assert.Equal(t, details, taskErr.Data)
+					return
+				}
 				assert.Equal(t, tc.wallet > 0, taskErr.NoRetry)
+				if taskErr.NoRetry {
+					details := dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "unconfirmed"}
+					if tc.status >= 300 {
+						details.Reason, details.UpstreamStatus = "upstream_http", tc.status
+					}
+					assert.Equal(t, details, taskErr.Data)
+				}
 				assert.NotContains(t, taskErr.Message, "private-provider")
 				assert.NotContains(t, taskErr.Message, "private.example")
 				if tc.wantMessage != "" {

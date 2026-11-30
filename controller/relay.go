@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -591,8 +592,8 @@ func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
 // executeTaskSubmission owns the retry, billing, and persistence lifecycle.
 // It deliberately performs no client response writes so JSON and protocol
 // presenters share the same durable task barrier. Its cancellation semantics
-// come from c.Request.Context: native task endpoints use the client context,
-// while the Responses bridge supplies an independently bounded context.
+// normally follow the request context. A confirmed C-compatible receipt gets
+// a separate deadline so that persistence can finish after a disconnect.
 func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*taskSubmissionOutcome, *taskdto.TaskError) {
 	return executeTaskSubmissionWith(c, relayInfo, relay.RelayTaskSubmit)
 }
@@ -708,8 +709,25 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		if taskErr == nil && result != nil && result.Platform == "c-compatible" && result.UpstreamTaskID != "" {
+			// Once the provider has accepted the job, finish recording it even if the caller disconnects.
+			request := c.Request
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 30*time.Second)
+			c.Request = request.WithContext(ctx)
+			defer func() {
+				c.Request = request
+				cancel()
+			}()
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
+			if taskErr != nil {
+				if _, observed := taskErr.Data.(taskdto.TaskSubmitFailure); observed {
+					stop := service.PolicyDecision{Action: "stop", Reason: "request_failed", Source: "system"}
+					service.RecordPolicyFailureWithTask(c, channel.Id, taskSubmissionAPIError(taskErr), stop, taskErr)
+					service.RecordRelayErrorLog(c, channel.Id, taskReportError(taskErr), relayInfo)
+				}
+			}
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
 		}
@@ -721,16 +739,14 @@ func executeTaskSubmissionWith(
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
-		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
+		service.RecordPolicyFailureWithTask(c, channel.Id, taskAPIError, decision, taskErr)
 		if !taskErr.LocalError {
 			processChannelError(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				taskAPIError,
 				relayInfo)
-		} else if requestplugin.Stopped(taskErr) {
-			// A request plugin stopped the attempt; its error log shows what
-			// the plugins did.
+		} else if requestplugin.Stopped(taskErr) || (taskErr.Code == "video_reference_upload_failed" && taskErr.Data != nil) {
 			service.RecordRelayErrorLog(c, channel.Id, taskReportError(taskErr), relayInfo)
 		}
 
@@ -1008,6 +1024,9 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
+		if failure, ok := taskErr.Data.(taskdto.TaskSubmitFailure); ok && failure.Stage == "generation_submit" {
+			stop.Reason = "non_retryable_error"
+		}
 	case requestplugin.Stopped(taskErr):
 		stop.Reason, stop.Source = "local_rejection", "plugin"
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):

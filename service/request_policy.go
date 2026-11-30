@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -23,16 +24,17 @@ type PolicyDecision struct {
 }
 
 type PolicyEvent struct {
-	Attempt     int            `json:"attempt"`
-	ChannelID   int            `json:"channel_id,omitempty"`
-	Group       string         `json:"group,omitempty"`
-	Rule        string         `json:"rule,omitempty"`
-	Status      int            `json:"status,omitempty"`
-	ErrorCode   string         `json:"error_code,omitempty"`
-	ErrorSource string         `json:"error_source,omitempty"`
-	ElapsedMS   int64          `json:"elapsed_ms"`
-	Decision    PolicyDecision `json:"decision"`
-	Health      string         `json:"health,omitempty"`
+	Attempt     int                    `json:"attempt"`
+	ChannelID   int                    `json:"channel_id,omitempty"`
+	Group       string                 `json:"group,omitempty"`
+	Rule        string                 `json:"rule,omitempty"`
+	Status      int                    `json:"status,omitempty"`
+	ErrorCode   string                 `json:"error_code,omitempty"`
+	ErrorSource string                 `json:"error_source,omitempty"`
+	TaskFailure *dto.TaskSubmitFailure `json:"task_failure,omitempty"`
+	ElapsedMS   int64                  `json:"elapsed_ms"`
+	Decision    PolicyDecision         `json:"decision"`
+	Health      string                 `json:"health,omitempty"`
 }
 
 // RequestPolicyState records how one request was routed so administrators can
@@ -98,6 +100,11 @@ func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) 
 // for it. The health entry mirrors the check in ProcessChannelError, which
 // performs the actual disable.
 func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, decision PolicyDecision) {
+	RecordPolicyFailureWithTask(c, channelID, err, decision, nil)
+}
+
+// RecordPolicyFailureWithTask records the submission stage and the observed cause when available.
+func RecordPolicyFailureWithTask(c *gin.Context, channelID int, err *types.NewAPIError, decision PolicyDecision, taskErr *dto.TaskError) {
 	if c == nil || err == nil {
 		return
 	}
@@ -115,9 +122,26 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 	if source == "local" {
 		event.Decision.Reason = "local_rejection"
 	}
+	if taskErr != nil {
+		if failure, ok := taskErr.Data.(dto.TaskSubmitFailure); ok {
+			event.TaskFailure = &failure
+			event.ErrorCode = taskErr.Code
+			switch failure.Reason {
+			case "upstream_http", "invalid_response":
+				event.ErrorSource, event.Decision.Source = "upstream", "upstream"
+			case "transport", "timeout":
+				event.ErrorSource, event.Decision.Source, event.Decision.Reason = "transport", "transport", "request_failed"
+			case "cancelled":
+				event.ErrorSource, event.Decision.Source, event.Decision.Reason = "local", "local", "request_failed"
+			default:
+				event.ErrorSource, event.Decision.Source, event.Decision.Reason = "unknown", "system", "request_failed"
+			}
+		}
+	}
 	state.AddEvent(event)
 	event.Decision, event.Health = decision, "unchanged"
-	if source != "local" && c.GetBool("auto_ban") && ShouldDisableChannel(err) {
+	evaluateHealth := taskErr == nil || (!taskErr.LocalError && c.Request != nil && c.Request.Context().Err() == nil)
+	if source != "local" && evaluateHealth && c.GetBool("auto_ban") && ShouldDisableChannel(err) {
 		event.Health = "channel_disable_requested"
 		if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
 			event.Health = "key_disable_requested"

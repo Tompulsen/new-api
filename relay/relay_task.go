@@ -387,7 +387,21 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (submitted *Ta
 	if err != nil {
 		var preparationErr interface{ HTTPStatusCode() int }
 		if errors.As(err, &preparationErr) {
-			return nil, service.TaskErrorWrapperLocal(err, "video_reference_upload_failed", preparationErr.HTTPStatusCode())
+			failure := service.TaskErrorWrapperLocal(err, "video_reference_upload_failed", preparationErr.HTTPStatusCode())
+			var uploadErr interface{ ReferenceUploadDetails() (string, int, int) }
+			if pluginKey == "c-compatible" && errors.As(err, &uploadErr) {
+				reason, upstreamStatus, attempt := uploadErr.ReferenceUploadDetails()
+				if reason == "" {
+					return nil, failure
+				}
+				details := dto.TaskSubmitFailure{Stage: "reference_upload", Reason: reason, UpstreamStatus: upstreamStatus}
+				if len(c.GetStringSlice("use_channel")) == 1 {
+					details.GenerationSubmitted = common.GetPointer(false)
+				}
+				failure.Data = details
+				logger.LogWarn(c, "video reference upload failed: channel_id=%d attempt=%d reason=%s upstream_status=%d", info.ChannelId, attempt, reason, upstreamStatus)
+			}
+			return nil, failure
 		}
 		return nil, service.TaskErrorWrapper(err, "build_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
@@ -402,12 +416,16 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (submitted *Ta
 	}
 
 	// 9. 发送请求
+	submitFailure := dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "unconfirmed"}
 	if pluginKey == "async-compatible" || pluginKey == "sd-compatible" || pluginKey == "c-compatible" || pluginKey == "async-image" {
 		// A lost reply may already have created a paid job; changing channel
 		// or rebuilding references could create another paid job.
 		defer func() {
 			if taskErr != nil {
 				taskErr.NoRetry = true
+				if pluginKey == "c-compatible" {
+					taskErr.Data = submitFailure
+				}
 			}
 		}()
 	}
@@ -426,6 +444,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (submitted *Ta
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		if pluginKey == "c-compatible" {
+			submitFailure.Reason, submitFailure.UpstreamStatus = "upstream_http", resp.StatusCode
 			return nil, cCompatibleSubmissionError(resp)
 		}
 		responseBody, _ := io.ReadAll(resp.Body)

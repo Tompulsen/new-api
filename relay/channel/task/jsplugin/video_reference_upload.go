@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -26,12 +29,31 @@ import (
 )
 
 type videoReferenceError struct {
-	message string
-	status  int
+	message        string
+	status         int
+	reason         string
+	upstreamStatus int
+	attempt        int
 }
 
 func (e *videoReferenceError) Error() string       { return e.message }
 func (e *videoReferenceError) HTTPStatusCode() int { return e.status }
+
+func (e *videoReferenceError) ReferenceUploadDetails() (string, int, int) {
+	return e.reason, e.upstreamStatus, e.attempt
+}
+
+func uploadTransportFailure(err error) string {
+	var networkErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkErr) && networkErr.Timeout():
+		return "timeout"
+	default:
+		return "transport"
+	}
+}
 
 type videoReferenceUploader struct {
 	adaptor *TaskAdaptor
@@ -389,13 +411,19 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 	if err != nil {
 		return reject("invalid reference upload proxy")
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	cCompatibleImage := cCompatible && mediaType == "image"
+	uploadTimeout := 30 * time.Second
+	if (cCompatible || async) && mediaType == "image" {
+		uploadTimeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), uploadTimeout)
 	defer cancel()
 	// The upload receives channel credentials, so it must never follow redirects.
 	noRedirects := *client
 	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	var response *http.Response
-	for attempt := 1; ; attempt++ {
+	attempt := 1
+	for ; ; attempt++ {
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(body.Bytes()))
 		if err != nil {
 			return reject("invalid reference upload request")
@@ -404,12 +432,13 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 		request.Header.Set("Content-Type", writer.FormDataContentType())
 		response, err = noRedirects.Do(request)
 		if err != nil {
-			return "", &videoReferenceError{message: "reference image upload failed", status: http.StatusBadGateway}
+			return "", &videoReferenceError{message: "reference image upload failed", status: http.StatusBadGateway, reason: uploadTransportFailure(err), attempt: attempt}
 		}
-		if !cCompatible || mediaType != "image" || response.StatusCode != http.StatusBadGateway || attempt == 2 || ctx.Err() != nil {
+		if !cCompatibleImage || response.StatusCode != http.StatusBadGateway || attempt == 2 || ctx.Err() != nil {
 			break
 		}
 		response.Body.Close()
+		logger.LogWarn(c, "video reference upload retry: upstream_status=%d channel_id=%d", response.StatusCode, u.info.ChannelId)
 	}
 	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
@@ -417,11 +446,14 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 		if response.StatusCode >= 500 || response.StatusCode == http.StatusTooManyRequests {
 			status = http.StatusBadGateway
 		}
-		return "", &videoReferenceError{message: fmt.Sprintf("reference image upload failed (HTTP %d)", response.StatusCode), status: status}
+		return "", &videoReferenceError{message: fmt.Sprintf("reference image upload failed (HTTP %d)", response.StatusCode), status: status, reason: "upstream_http", upstreamStatus: response.StatusCode, attempt: attempt}
 	}
 	reply, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
-	if err != nil || len(reply) > 1<<20 {
-		return reject("invalid reference image upload response")
+	if err != nil {
+		return "", &videoReferenceError{message: "invalid reference image upload response", status: http.StatusBadRequest, reason: uploadTransportFailure(err), attempt: attempt}
+	}
+	if len(reply) > 1<<20 {
+		return "", &videoReferenceError{message: "invalid reference image upload response", status: http.StatusBadRequest, reason: "invalid_response", attempt: attempt}
 	}
 	var result struct {
 		URL     string `json:"url"`
@@ -434,11 +466,11 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 		} `json:"data"`
 	}
 	if common.Unmarshal(reply, &result) != nil {
-		return reject("invalid reference image upload response")
+		return "", &videoReferenceError{message: "invalid reference image upload response", status: http.StatusBadRequest, reason: "invalid_response", attempt: attempt}
 	}
 	if cCompatible {
 		if !videoMediaID.MatchString(result.MediaID) {
-			return reject("reference upload did not return a valid media ID")
+			return "", &videoReferenceError{message: "reference upload did not return a valid media ID", status: http.StatusBadRequest, reason: "invalid_response", attempt: attempt}
 		}
 		u.urls[cacheKey] = result.MediaID
 		return result.MediaID, nil

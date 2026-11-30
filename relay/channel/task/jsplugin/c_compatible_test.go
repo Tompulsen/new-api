@@ -2,6 +2,7 @@ package jsplugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"image"
 	"image/png"
@@ -34,6 +35,23 @@ func TestCCompatibleVideoContract(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "C兼容", plugin.Meta.Name)
 	assert.Empty(t, plugin.Meta.Models)
+	t.Run("complete receipt survives caller disconnect", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/videos", nil)
+		recorder := httptest.NewRecorder()
+		recorder.WriteHeader(http.StatusAccepted)
+		_, err := io.WriteString(recorder, `{"id":"confirmed-id","status":"queued"}`)
+		require.NoError(t, err)
+		resp := recorder.Result()
+		defer resp.Body.Close()
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+		parsed, taskErr := New(plugin).ParseResponse(c, resp, info)
+		require.Nil(t, taskErr)
+		require.NotNil(t, parsed)
+		assert.Equal(t, "confirmed-id", parsed.UpstreamTaskID)
+	})
 	ctx := map[string]any{
 		"baseUrl": "https://upstream.example/v1/", "apiKey": "secret",
 		"publicTaskId": "task-public-123", "model": "client-alias", "upstreamModel": "another-video-model",

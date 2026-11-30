@@ -759,7 +759,12 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	}
 	headers := make(map[string][]string, len(resp.Header))
 	maps.Copy(headers, resp.Header)
-	value, err := a.plugin.Engine.Call(c.Request.Context(), "parseSubmitResponse", a.submitContext(c, info), map[string]any{"statusCode": resp.StatusCode, "headers": headers, "body": responseBody})
+	parseCtx := c.Request.Context()
+	if a.plugin.Meta.Key == "c-compatible" {
+		// The complete receipt is in memory. Let the bounded hook recover its task ID after a disconnect.
+		parseCtx = context.WithoutCancel(parseCtx)
+	}
+	value, err := a.plugin.Engine.Call(parseCtx, "parseSubmitResponse", a.submitContext(c, info), map[string]any{"statusCode": resp.StatusCode, "headers": headers, "body": responseBody})
 	if err != nil {
 		logger.LogDebug(
 			c,

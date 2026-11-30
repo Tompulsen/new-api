@@ -425,6 +425,31 @@ func TestExecuteTaskSubmissionCallerCancellationDuringSubmitRefundsBeforeDurable
 	assert.False(t, c.Writer.Written())
 }
 
+func TestConfirmedCVideoSurvivesCallerDisconnect(t *testing.T) {
+	events := []string{}
+	db := setupTaskSubmissionDatabase(t, true, &events, &model.User{}, &model.Channel{})
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	c.Request = c.Request.WithContext(ctx)
+	outcome, taskErr := executeTaskSubmissionWith(c, taskSubmissionRelayInfo(billing), func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		cancel()
+		return &relay.TaskSubmitResult{Platform: "c-compatible", UpstreamTaskID: "confirmed-id"}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", outcome.Task.TaskID).Take(&stored).Error)
+	assert.Equal(t, "confirmed-id", stored.PrivateData.UpstreamTaskID)
+	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+	assert.Zero(t, billing.refunds)
+	assert.ErrorIs(t, c.Request.Context().Err(), context.Canceled)
+}
+
 func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
@@ -462,10 +487,9 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 // TEST_TASK_DB_DIALECT (SQLite in memory by default) and records every task
 // INSERT in events so tests can assert the reserve → insert → settle order.
 // Without migrate the task table does not exist and inserts fail.
-func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *gorm.DB {
+func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string, models ...any) *gorm.DB {
 	t.Helper()
 	previousDB := model.DB
-	var models []any
 	if migrate {
 		models = append(models, &model.Task{})
 	}
@@ -655,6 +679,77 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	c := taskSubmissionTestContext()
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
+}
+
+func TestCVideoSubmissionFailureEvidence(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{})
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousRedis, previousMemory, previousErrorLog, previousRetries := common.RedisEnabled, common.MemoryCacheEnabled, constant.ErrorLogEnabled, common.RetryTimes
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.MemoryCacheEnabled, constant.ErrorLogEnabled, common.RetryTimes = false, false, true, 0
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, constant.ErrorLogEnabled, common.RetryTimes = previousRedis, previousMemory, previousErrorLog, previousRetries
+	})
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "video-test"}).Error)
+	for _, tc := range []struct {
+		code, source, decision, wireData string
+		failure                          dto.TaskSubmitFailure
+		local                            bool
+	}{
+		{"video_reference_upload_failed", "transport", "attempt_budget_exhausted", `{"stage":"reference_upload","reason":"timeout","generation_submitted":false}`,
+			dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "timeout", GenerationSubmitted: common.GetPointer(false)}, true},
+		{"fail_to_fetch_task", "upstream", "non_retryable_error", `{"stage":"generation_submit","reason":"upstream_http","upstream_status":502}`,
+			dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "upstream_http", UpstreamStatus: http.StatusBadGateway}, false},
+		{"do_request_failed", "unknown", "non_retryable_error", `{"stage":"generation_submit","reason":"unconfirmed"}`,
+			dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "unconfirmed"}, false},
+		{"video_reference_upload_failed", "local", "request_failed", "", dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "cancelled", GenerationSubmitted: common.GetPointer(false)}, true},
+	} {
+		t.Run(tc.failure.Reason, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/videos", strings.NewReader("{}"))
+			c.Set("id", 1)
+			c.Set(common.RequestIdKey, tc.failure.Reason)
+			outcome, taskErr := executeTaskSubmissionWith(c, taskSubmissionRelayInfo(nil), func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				if tc.failure.Reason == "cancelled" {
+					cancel()
+				}
+				return nil, &dto.TaskError{Code: tc.code, Message: "Video request failed", StatusCode: http.StatusBadGateway,
+					Data: tc.failure, LocalError: tc.local, NoRetry: tc.failure.Stage == "generation_submit"}
+			})
+			require.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			respondTaskSubmissionError(c, taskErr)
+			if tc.failure.Reason == "cancelled" {
+				assert.Equal(t, http.StatusRequestTimeout, recorder.Code)
+				assert.Equal(t, "request_cancelled", taskErr.Code)
+			} else {
+				require.Equal(t, http.StatusBadGateway, recorder.Code)
+				assert.JSONEq(t, fmt.Sprintf(`{"code":%q,"message":"Video request failed","data":%s}`, tc.code, tc.wireData), recorder.Body.String())
+			}
+			var logs []model.Log
+			require.NoError(t, db.Where("request_id = ?", tc.failure.Reason).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			var logged struct {
+				AdminInfo struct {
+					Events []service.PolicyEvent `json:"request_policy"`
+				} `json:"admin_info"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &logged))
+			events := logged.AdminInfo.Events
+			require.Len(t, events, 3)
+			assert.Equal(t, tc.source, events[1].ErrorSource)
+			require.NotNil(t, events[1].TaskFailure)
+			assert.Equal(t, tc.failure, *events[1].TaskFailure)
+			assert.Equal(t, tc.decision, events[2].Decision.Reason)
+		})
+	}
 }
 
 // Local task rejections carry a message but no cause; the response and the

@@ -5,7 +5,7 @@ import (
 )
 
 type TaskError struct {
-	// NoRetry prevents duplicate upstream work after a response has been accepted.
+	// NoRetry prevents replay when the upstream may already have accepted work.
 	NoRetry    bool   `json:"-"`
 	Code       string `json:"code"`
 	Message    string `json:"message"`
@@ -13,6 +13,14 @@ type TaskError struct {
 	StatusCode int    `json:"-"`
 	LocalError bool   `json:"-"`
 	Error      error  `json:"-"`
+}
+
+// TaskSubmitFailure describes what the gateway observed while submitting a task.
+type TaskSubmitFailure struct {
+	Stage               string `json:"stage"`
+	Reason              string `json:"reason"`
+	UpstreamStatus      int    `json:"upstream_status,omitempty"`
+	GenerationSubmitted *bool  `json:"generation_submitted,omitempty"`
 }
 
 type TaskData interface {
