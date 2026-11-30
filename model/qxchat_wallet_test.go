@@ -167,6 +167,8 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 		expiry := time.Now().Add(time.Hour).Unix()
 		ordinary := unifiedWalletCharity(t, user.Id, 10000, expiry-1800)
 		unlimited := unifiedWalletCharity(t, user.Id, 10000, 0)
+		imported := unifiedWalletCharity(t, user.Id, 10000, expiry-2400)
+		require.NoError(t, DB.Model(&imported).Update("source", "qxchat_legacy").Error)
 		later := unifiedWalletCharity(t, user.Id, 30000, expiry+3600)
 		soon := unifiedWalletCharity(t, user.Id, 20000, expiry)
 		expired := unifiedWalletCharity(t, user.Id, 40000, expiry-7200)
@@ -188,17 +190,26 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 		require.NoError(t, DB.First(&later, later.ID).Error)
 		assert.Equal(t, int64(20000), later.RemainingQuota)
 		assert.Len(t, reservations, sharedCallsBefore)
-		exhausted, err := ReserveWalletRealtimeUsage(user.Id, operationID, 180000, 180000)
+		require.NoError(t, ChangeWalletOperation(user.Id, operationID, 65000, "reserved", true))
+		require.NoError(t, DB.First(&ordinary, ordinary.ID).Error)
+		assert.Zero(t, ordinary.RemainingQuota)
+		require.NoError(t, DB.First(&unlimited, unlimited.ID).Error)
+		assert.Equal(t, int64(5000), unlimited.RemainingQuota)
+		require.NoError(t, DB.First(&imported, imported.ID).Error)
+		assert.Equal(t, imported.InitialQuota, imported.RemainingQuota, "all welfare precedes earlier-expiring QX imports")
+		assert.Len(t, reservations, sharedCallsBefore)
+		require.NoError(t, ChangeWalletOperation(user.Id, operationID, 30000, "reserved", false))
+		exhausted, err := ReserveWalletRealtimeUsage(user.Id, operationID, 190000, 190000)
 		require.NoError(t, err)
 		assert.False(t, exhausted)
 		assert.Equal(t, permanentBefore-10000, getUserQuotaFromDB(t, user.Id))
-		assert.Equal(t, 20000, getTokenFromDB(t, requestToken.Id).RemainQuota)
+		assert.Equal(t, 10000, getTokenFromDB(t, requestToken.Id).RemainQuota)
 		require.Len(t, reservations, sharedCallsBefore+1)
 		sharedRequest := reservations[len(reservations)-1]
 		sharedStatus, err := GetQXChatWalletReservationStatus(sharedRequest)
 		require.NoError(t, err)
 		assert.Equal(t, int64(100000), sharedStatus.Quota)
-		for _, lot := range []UnifiedWalletLot{soon, later, ordinary, unlimited} {
+		for _, lot := range []UnifiedWalletLot{soon, later, ordinary, unlimited, imported} {
 			require.NoError(t, DB.First(&lot, lot.ID).Error)
 			assert.Zero(t, lot.RemainingQuota)
 		}
@@ -213,7 +224,7 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 		assert.Zero(t, sharedStatus.Quota)
 		require.NoError(t, DB.First(&later, later.ID).Error)
 		assert.Equal(t, int64(10000), later.RemainingQuota, "reduced usage retains lottery spending")
-		for _, lot := range []UnifiedWalletLot{ordinary, unlimited} {
+		for _, lot := range []UnifiedWalletLot{ordinary, unlimited, imported} {
 			require.NoError(t, DB.First(&lot, lot.ID).Error)
 			assert.Equal(t, lot.InitialQuota, lot.RemainingQuota)
 		}
@@ -247,7 +258,7 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 		mu.Lock()
 		invalidSignature = false
 		mu.Unlock()
-		for _, original := range []UnifiedWalletLot{soon, later, ordinary, unlimited, expired} {
+		for _, original := range []UnifiedWalletLot{soon, later, ordinary, unlimited, imported, expired} {
 			var stored UnifiedWalletLot
 			require.NoError(t, DB.First(&stored, original.ID).Error)
 			assert.Equal(t, original.InitialQuota, stored.RemainingQuota)
