@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -34,13 +35,14 @@ type videoReferenceError struct {
 	reason         string
 	upstreamStatus int
 	attempt        int
+	noRetry        bool
 }
 
 func (e *videoReferenceError) Error() string       { return e.message }
 func (e *videoReferenceError) HTTPStatusCode() int { return e.status }
 
-func (e *videoReferenceError) ReferenceUploadDetails() (string, int, int) {
-	return e.reason, e.upstreamStatus, e.attempt
+func (e *videoReferenceError) ReferenceUploadDetails() (string, int, int, bool) {
+	return e.reason, e.upstreamStatus, e.attempt, e.noRetry
 }
 
 func uploadTransportFailure(err error) string {
@@ -59,6 +61,7 @@ type videoReferenceUploader struct {
 	adaptor *TaskAdaptor
 	info    *relaycommon.RelayInfo
 	urls    map[string]string
+	direct  bool
 }
 
 var generationFileID = regexp.MustCompile(`^file_[A-Za-z0-9_-]{16,100}$`)
@@ -369,6 +372,29 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 		u.urls[cacheKey] = link
 		return link, nil
 	}
+	baseURL := strings.TrimRight(u.info.ChannelBaseUrl, "/")
+	if async || cCompatible {
+		baseURL = strings.TrimSuffix(baseURL, "/v1")
+	}
+	uploadTimeout := 30 * time.Second
+	if (cCompatible || async) && mediaType == "image" {
+		uploadTimeout = 10 * time.Minute
+	}
+	if u.direct {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), uploadTimeout)
+		defer cancel()
+		if _, inline := source["dataUrl"]; inline {
+			if extensions, _ := mime.ExtensionsByType(contentType); len(extensions) > 0 {
+				filename += extensions[0]
+			}
+		}
+		id, err := uploadDirectReference(ctx, u.info, baseURL, filename, contentType, data)
+		if err == nil {
+			u.adaptor.directUploadBase = baseURL
+			u.urls[cacheKey] = id
+		}
+		return id, err
+	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	model := u.info.UpstreamModelName
@@ -396,10 +422,6 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 	if err = writer.Close(); err != nil {
 		return "", err
 	}
-	baseURL := strings.TrimRight(u.info.ChannelBaseUrl, "/")
-	if async || cCompatible {
-		baseURL = strings.TrimSuffix(baseURL, "/v1")
-	}
 	uploadURL := baseURL + "/v1/files"
 	if cCompatible {
 		uploadURL = baseURL + "/v1/media/uploads"
@@ -412,10 +434,6 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 		return reject("invalid reference upload proxy")
 	}
 	cCompatibleImage := cCompatible && mediaType == "image"
-	uploadTimeout := 30 * time.Second
-	if (cCompatible || async) && mediaType == "image" {
-		uploadTimeout = 10 * time.Minute
-	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), uploadTimeout)
 	defer cancel()
 	// The upload receives channel credentials, so it must never follow redirects.

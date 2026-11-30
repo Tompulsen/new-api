@@ -4,23 +4,29 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/abema/go-mp4"
 	"github.com/gin-gonic/gin"
@@ -204,7 +210,7 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 			}
 			c.Set("task_request", req)
 			info := &relaycommon.RelayInfo{
-				ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL + "/v1", ApiKey: "secret", UpstreamModelName: "video-model"},
+				ChannelMeta:   &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin, ChannelBaseUrl: server.URL + "/v1", ApiKey: "secret", UpstreamModelName: "video-model"},
 				TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task-public-123"}, OriginModelName: "client-alias",
 			}
 			adaptor := New(plugin)
@@ -243,6 +249,282 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 			assert.Equal(t, server.URL+"/v1/tasks/upstream-123/content?delivery=stream", content.URL)
 			assert.Equal(t, http.MethodHead, content.Method)
 			assert.True(t, content.StripCredentialsOnRedirect)
+		})
+	}
+}
+
+func TestCCompatibleDirectReferenceUpload(t *testing.T) {
+	service.InitHttpClient()
+	source, err := plugins.Source("c-compatible")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "c-compatible"})
+	require.NoError(t, err)
+	var pngBytes bytes.Buffer
+	require.NoError(t, png.Encode(&pngBytes, image.NewRGBA(image.Rect(0, 0, 2, 2))))
+	data := pngBytes.Bytes()
+	var otherPNG bytes.Buffer
+	require.NoError(t, png.Encode(&otherPNG, image.NewRGBA(image.Rect(0, 0, 4, 2))))
+	storedConfig, err := plugin.ValidateChannelConfig([]byte(`{"direct_reference_upload":true}`))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"direct_reference_upload":true}`, string(storedConfig))
+	require.Empty(t, plugin.Meta.BaseURL)
+	require.JSONEq(t, `{"direct_reference_upload":false}`, string(plugin.ChannelConfigFor(nil)))
+	const path = "/proxy/v3/media/uploads"
+	const submitPath = "/proxy/v1/videos"
+	const uploadID = "upl_0123456789abcdef0123456789abcdef"
+	const mediaID = "med_direct_reference"
+	const generationKey = "task-public-123"
+
+	for _, tc := range []struct {
+		name  string
+		steps string
+		fail  bool
+	}{
+		{"single", "apply put submit", false},
+		{"no channel address", "", true},
+		{"insecure channel address", "", true},
+		{"inline images", "apply put apply put submit", false},
+		{"retry application", "apply apply put submit", false},
+		{"expired authorization", "apply sign put submit", false},
+		{"platform redirect", "apply", true},
+		{"multipart", "apply part1 put part2 put complete complete submit", false},
+		{"lost confirmation", "apply part1 put part2 put complete complete submit", false},
+		{"generation pending", "apply put submit submit", false},
+		{"generation conflict", "apply put submit", false},
+		{"missing part", "apply part1 put status", true},
+		{"lost acknowledgement", "apply put status complete submit", false},
+		{"storage redirect", "apply put", true},
+		{"credential in signed headers", "apply", true},
+		{"wrong length", "apply", true},
+		{"wrong session", "apply part1", true},
+		{"terminal confirmation", "apply part1 put part2 put complete", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			multipart := strings.Contains(tc.steps, "part1")
+			var steps []string
+			var firstKey, firstBody, generationBody string
+			partSize := len(data) - 3
+			part, completes := 0, 0
+			var stored bytes.Buffer
+			expectedImages := []any{map[string]any{"media_id": mediaID}}
+			rt := taskQueryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				var payload any
+				status := http.StatusOK
+				assert.Empty(t, req.Header.Get("Cookie"))
+				if req.URL.Host == "storage.example" {
+					steps = append(steps, "put")
+					assert.Equal(t, http.MethodPut, req.Method)
+					assert.Equal(t, "signature", req.URL.Query().Get("token"))
+					assert.Equal(t, "signed-value", req.Header.Get("X-Upload-Tag"))
+					assert.Empty(t, req.Header.Get("Authorization"))
+					assert.Empty(t, req.Header.Get("Idempotency-Key"))
+					raw, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					assert.EqualValues(t, len(raw), req.ContentLength)
+					stored.Write(raw)
+					switch tc.name {
+					case "storage redirect":
+						w.Header().Set("Location", "https://storage.example/other")
+						status = http.StatusFound
+					case "lost acknowledgement", "missing part":
+						return nil, io.ErrUnexpectedEOF
+					}
+				} else {
+					require.Equal(t, "media.example", req.URL.Host)
+					assert.Equal(t, "Bearer platform-secret", req.Header.Get("Authorization"))
+					s := map[string]any{"upload_id": uploadID, "media_id": mediaID, "state": "authorized", "mode": "single", "part_count": 1, "part_size": len(data)}
+					size := len(data)
+					filename := "ref.png"
+					secondImage := tc.name == "inline images" && firstKey != ""
+					if tc.name == "inline images" {
+						filename = "reference.png"
+						if secondImage {
+							size = otherPNG.Len()
+							s["media_id"] = "med_second"
+						}
+					}
+					if multipart {
+						s["mode"], s["part_count"], s["part_size"] = "multipart", 2, partSize
+					}
+					if req.URL.Path != path && req.URL.Path != submitPath {
+						assert.Empty(t, req.Header.Get("Idempotency-Key"))
+						if req.Method == http.MethodPost {
+							raw, err := io.ReadAll(req.Body)
+							require.NoError(t, err)
+							assert.JSONEq(t, "{}", string(raw))
+						}
+					}
+					switch req.URL.Path {
+					case path:
+						steps = append(steps, "apply")
+						assert.Equal(t, http.MethodPost, req.Method)
+						raw, err := io.ReadAll(req.Body)
+						require.NoError(t, err)
+						key := req.Header.Get("Idempotency-Key")
+						require.True(t, len(key) >= 8 && len(key) <= 128 && key != generationKey)
+						assert.JSONEq(t, fmt.Sprintf(`{"filename":%q,"size_bytes":%d,"mime_type":"image/png","purpose":"media","confirmation_mode":"object"}`, filename, size), string(raw))
+						if secondImage {
+							assert.NotEqual(t, firstKey, key)
+						} else if firstKey != "" {
+							assert.Equal(t, firstKey, key)
+							assert.Equal(t, firstBody, string(raw))
+						}
+						firstKey, firstBody = key, string(raw)
+						status = http.StatusCreated
+						if tc.name == "platform redirect" {
+							w.Header().Set("Location", "https://storage.example/other")
+							status = http.StatusFound
+						}
+						if tc.name == "retry application" && len(steps) == 1 {
+							w.Header().Set("Retry-After", "0")
+							w.WriteHeader(http.StatusBadGateway)
+							return w.Result(), nil
+						}
+					case path + "/" + uploadID + "/parts/1/authorization", path + "/" + uploadID + "/parts/2/authorization":
+						part++
+						steps = append(steps, fmt.Sprintf("part%d", part))
+						assert.Equal(t, http.MethodPost, req.Method)
+						assert.Equal(t, fmt.Sprintf("%s/%s/parts/%d/authorization", path, uploadID, part), req.URL.Path)
+						size = min(partSize, len(data)-(part-1)*partSize)
+						if tc.name == "wrong session" {
+							s["media_id"] = "med_unrelated"
+						}
+					case path + "/" + uploadID:
+						steps = append(steps, "status")
+						assert.Equal(t, http.MethodGet, req.Method)
+					case path + "/" + uploadID + "/authorization":
+						steps = append(steps, "sign")
+						assert.Equal(t, http.MethodPost, req.Method)
+					case path + "/" + uploadID + "/complete":
+						steps = append(steps, "complete")
+						completes++
+						assert.Equal(t, http.MethodPost, req.Method)
+						s["state"] = "ready"
+						if tc.name == "multipart" && completes == 1 {
+							status, s["state"] = http.StatusAccepted, "validating"
+						}
+						if tc.name == "lost confirmation" && completes == 1 {
+							w.Header().Set("Retry-After", "0")
+							_, _ = w.WriteString(`{"upload_id":`)
+							return w.Result(), nil
+						}
+						if tc.name == "terminal confirmation" {
+							status = http.StatusConflict
+							s["error"] = map[string]any{"code": "media_verification_pending", "retryable": false}
+						}
+					case submitPath:
+						steps = append(steps, "submit")
+						assert.Equal(t, http.MethodPost, req.Method)
+						assert.Equal(t, generationKey, req.Header.Get("Idempotency-Key"))
+						raw, err := io.ReadAll(req.Body)
+						require.NoError(t, err)
+						var submitted map[string]any
+						require.NoError(t, common.Unmarshal(raw, &submitted))
+						assert.Equal(t, expectedImages, submitted["input_images"])
+						wantBytes := data
+						if tc.name == "inline images" {
+							wantBytes = bytes.Join([][]byte{data, otherPNG.Bytes()}, nil)
+						}
+						assert.Equal(t, wantBytes, stored.Bytes())
+						if generationBody == "" && strings.HasPrefix(tc.name, "generation ") {
+							code := "media_verification_pending"
+							if tc.name == "generation conflict" {
+								code = "idempotency_conflict"
+							}
+							w.Header().Set("Retry-After", "0")
+							w.WriteHeader(http.StatusConflict)
+							fmt.Fprintf(w, `{"error":{"code":%q,"retryable":true}}`, code)
+						} else {
+							if generationBody != "" {
+								assert.Equal(t, generationBody, string(raw))
+							}
+							w.WriteHeader(http.StatusAccepted)
+						}
+						generationBody = string(raw)
+						response := w.Result()
+						response.Request = req
+						return response, nil
+					default:
+						t.Fatalf("unexpected route %s", req.URL.Path)
+					}
+					headers := map[string]string{"X-Upload-Tag": "signed-value"}
+					if tc.name == "wrong length" {
+						size++
+					} else if tc.name == "credential in signed headers" {
+						headers["Authorization"] = "Bearer platform-secret"
+					}
+					expires := time.Now().Add(time.Minute)
+					if tc.name == "expired authorization" && req.URL.Path == path {
+						expires = time.Now().Add(-time.Minute)
+					}
+					s["authorization"] = map[string]any{"method": "PUT", "url": "https://storage.example/object?token=signature", "headers": headers, "content_length": size, "expires_at": expires.Unix()}
+					payload = s
+				}
+				w.WriteHeader(status)
+				if payload != nil {
+					b, err := common.Marshal(payload)
+					require.NoError(t, err)
+					_, err = w.Write(b)
+					require.NoError(t, err)
+				}
+				return w.Result(), nil
+			})
+			jar, err := cookiejar.New(nil)
+			require.NoError(t, err)
+			jar.SetCookies(&url.URL{Scheme: "https", Host: "storage.example"}, []*http.Cookie{{Name: "session", Value: "secret", Path: "/"}})
+			for _, client := range []*http.Client{service.GetHttpClient(), service.GetSSRFProtectedHTTPClient()} {
+				previous := *client
+				t.Cleanup(func() { *client = previous })
+				client.Transport, client.Jar = rt, jar
+			}
+			c := newMultipartFileContext(t, "input_reference", "ref.png", "image/png", data)
+			task := map[string]any{"prompt": "waves", "seconds": 6}
+			if tc.name == "inline images" {
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader("{}"))
+				c.Request.Header.Set("Content-Type", "application/json")
+				first := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
+				second := "data:image/png;base64," + base64.StdEncoding.EncodeToString(otherPNG.Bytes())
+				task["images"] = []any{first, first, second}
+				expectedImages = append(expectedImages, map[string]any{"media_id": "med_second"})
+			}
+			c.Set("task_request", task)
+			info := &relaycommon.RelayInfo{
+				ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: "https://media.example/proxy/v1/", ChannelType: constant.ChannelTypeTaskPlugin, ChannelOtherSettings: dto.ChannelOtherSettings{PluginConfig: storedConfig}, ApiKey: "platform-secret", UpstreamModelName: "video-model"},
+				TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: generationKey}, OriginModelName: "video-model",
+			}
+			switch tc.name {
+			case "no channel address":
+				info.ChannelBaseUrl = ""
+			case "insecure channel address":
+				info.ChannelBaseUrl = "http://media.example/v1/"
+			}
+			adaptor := New(plugin)
+			adaptor.Init(info)
+			body, err := adaptor.BuildRequestBody(c, info)
+			if tc.fail {
+				require.Nil(t, body)
+				if tc.name == "no channel address" {
+					require.Error(t, err)
+					assert.Empty(t, steps)
+					return
+				}
+				var failure *videoReferenceError
+				require.ErrorAs(t, err, &failure)
+				assert.True(t, failure.noRetry)
+				assert.NotContains(t, err.Error(), "token=signature")
+			} else {
+				require.NoError(t, err)
+				resp, err := adaptor.DoRequest(c, info, body)
+				require.NoError(t, err)
+				want := http.StatusAccepted
+				if tc.name == "generation conflict" {
+					want = http.StatusConflict
+				}
+				require.Equal(t, want, resp.StatusCode)
+				resp.Body.Close()
+			}
+			assert.Equal(t, strings.Join(steps, " "), tc.steps)
 		})
 	}
 }

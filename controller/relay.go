@@ -1024,7 +1024,7 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
-		if failure, ok := taskErr.Data.(taskdto.TaskSubmitFailure); ok && failure.Stage == "generation_submit" {
+		if failure, ok := taskErr.Data.(taskdto.TaskSubmitFailure); ok && (failure.Stage == "generation_submit" || failure.Stage == "reference_upload") {
 			stop.Reason = "non_retryable_error"
 		}
 	case requestplugin.Stopped(taskErr):

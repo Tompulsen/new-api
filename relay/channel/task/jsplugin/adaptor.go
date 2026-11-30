@@ -142,6 +142,7 @@ type TaskAdaptor struct {
 	requestHeaders   map[string]string
 	files            []map[string]any
 	referenceUploads *videoReferenceUploader
+	directUploadBase string
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -368,6 +369,7 @@ func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, _ *r
 }
 
 func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
+	a.directUploadBase = ""
 	descriptor, err := a.buildSubmit(c, info)
 	if err != nil {
 		return nil, err
@@ -451,6 +453,13 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 	uploads := &videoReferenceUploader{adaptor: a, info: info, urls: make(map[string]string)}
+	if a.plugin.Meta.Key == "c-compatible" && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin {
+		var config struct {
+			DirectReferenceUpload bool `json:"direct_reference_upload"`
+		}
+		settings := a.plugin.ChannelConfigFor(info.ChannelOtherSettings.PluginConfig)
+		uploads.direct = common.Unmarshal(settings, &config) == nil && config.DirectReferenceUpload
+	}
 	prepared := false
 	defer func() {
 		if !prepared {
@@ -654,6 +663,9 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, bod
 		defer func() { c.Request.Method = originalMethod }()
 	}
 	resp, err := channel.DoTaskApiRequest(a, c, info, body)
+	if err == nil && a.directUploadBase != "" && (resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusTooManyRequests) {
+		return retryPendingMedia(c, info, a.directUploadBase, resp)
+	}
 	if release != nil {
 		if err != nil || resp == nil {
 			release()

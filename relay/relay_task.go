@@ -388,9 +388,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (submitted *Ta
 		var preparationErr interface{ HTTPStatusCode() int }
 		if errors.As(err, &preparationErr) {
 			failure := service.TaskErrorWrapperLocal(err, "video_reference_upload_failed", preparationErr.HTTPStatusCode())
-			var uploadErr interface{ ReferenceUploadDetails() (string, int, int) }
+			var uploadErr interface {
+				ReferenceUploadDetails() (string, int, int, bool)
+			}
 			if pluginKey == "c-compatible" && errors.As(err, &uploadErr) {
-				reason, upstreamStatus, attempt := uploadErr.ReferenceUploadDetails()
+				reason, upstreamStatus, attempt, noRetry := uploadErr.ReferenceUploadDetails()
+				failure.NoRetry = noRetry
 				if reason == "" {
 					return nil, failure
 				}

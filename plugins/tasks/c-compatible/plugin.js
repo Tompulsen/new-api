@@ -4,12 +4,18 @@ export const meta = {
   name: "C兼容",
   icon: "text:C",
   description: { en: "Asynchronous video generation and source video processing", zh: "异步视频生成与源视频处理" },
-  version: "1.0.3",
+  version: "1.0.4",
   author: { name: "QuantumNous" },
   models: [],
   fetchMode: "per_task",
   upstreams: ["vendor"],
   protocols: ["openai_video"],
+  channelConfig: {
+    type: "object",
+    properties: {
+      direct_reference_upload: { type: "boolean", title: { en: "Use V3 direct uploads for reference media", zh: "启用 V3 参考素材直传" }, default: false },
+    },
+  },
   usageSchema: {
     seconds: { type: "number", unit: "second", description: { en: "Video generation or processing unit price", zh: "视频生成或处理单价" } },
   },
