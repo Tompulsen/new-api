@@ -129,7 +129,14 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 	require.NoError(t, err)
 	var imageBytes bytes.Buffer
 	require.NoError(t, png.Encode(&imageBytes, image.NewRGBA(image.Rect(0, 0, 2, 2))))
-	for _, input := range []string{"multipart", "base64", "upload failure", "invalid media ID"} {
+	for _, tc := range []struct {
+		input       string
+		wantUploads int
+	}{
+		{"multipart", 1}, {"base64", 1}, {"first upload returns 502", 2},
+		{"upload failure", 2}, {"upload rejected", 1}, {"invalid media ID", 1},
+	} {
+		input := tc.input
 		t.Run(input, func(t *testing.T) {
 			uploads, queries := 0, 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,8 +153,12 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 					data, err := io.ReadAll(file)
 					require.NoError(t, err)
 					assert.Equal(t, imageBytes.Bytes(), data)
-					if input == "upload failure" {
+					if input == "upload failure" || (input == "first upload returns 502" && uploads == 1) {
 						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					if input == "upload rejected" {
+						w.WriteHeader(http.StatusBadRequest)
 						return
 					}
 					w.WriteHeader(http.StatusCreated)
@@ -187,9 +198,9 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 			assert.Equal(t, map[string]any{"seconds": float64(6)}, facts, "image references do not add video seconds")
 			assert.Zero(t, uploads, "validation must not upload before billing reservation")
 			reader, err := adaptor.BuildRequestBody(c, info)
-			if input == "upload failure" || input == "invalid media ID" {
+			assert.Equal(t, tc.wantUploads, uploads)
+			if input == "upload failure" || input == "upload rejected" || input == "invalid media ID" {
 				require.Error(t, err)
-				assert.Equal(t, 1, uploads)
 				return
 			}
 			require.NoError(t, err)
@@ -197,7 +208,6 @@ func TestCCompatibleMediaAndTaskRequests(t *testing.T) {
 			require.NoError(t, common.DecodeJson(reader, &body))
 			assert.Equal(t, []any{map[string]any{"media_id": "med_uploaded_reference"}}, body["input_images"])
 			assert.NotContains(t, body, "input_reference")
-			assert.Equal(t, 1, uploads)
 			task := &model.Task{TaskID: "task-public-123", Status: model.TaskStatusSuccess}
 			task.PrivateData.UpstreamTaskID = "upstream-123"
 			response, err := adaptor.FetchTask(server.URL+"/v1", "secret", task, "")

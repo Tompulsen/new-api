@@ -391,18 +391,25 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &body)
-	if err != nil {
-		return reject("invalid reference upload request")
-	}
-	request.Header.Set("Authorization", "Bearer "+u.info.ApiKey)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
 	// The upload receives channel credentials, so it must never follow redirects.
 	noRedirects := *client
 	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := noRedirects.Do(request)
-	if err != nil {
-		return "", &videoReferenceError{message: "reference image upload failed", status: http.StatusBadGateway}
+	var response *http.Response
+	for attempt := 1; ; attempt++ {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(body.Bytes()))
+		if err != nil {
+			return reject("invalid reference upload request")
+		}
+		request.Header.Set("Authorization", "Bearer "+u.info.ApiKey)
+		request.Header.Set("Content-Type", writer.FormDataContentType())
+		response, err = noRedirects.Do(request)
+		if err != nil {
+			return "", &videoReferenceError{message: "reference image upload failed", status: http.StatusBadGateway}
+		}
+		if !cCompatible || mediaType != "image" || response.StatusCode != http.StatusBadGateway || attempt == 2 || ctx.Err() != nil {
+			break
+		}
+		response.Body.Close()
 	}
 	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
