@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { AlertTriangle, ChevronDown, PaintBucket } from 'lucide-react'
+import { AlertTriangle, ChevronDown, PaintBucket, Trash2 } from 'lucide-react'
 import { useRef, useState, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -56,6 +56,7 @@ import {
 import { PricingAmountInput } from '@/features/model-pricing/pricing-amount-input'
 import { getTaskUsagePriceUnitLabelKey } from '@/features/pricing/lib/dynamic-price'
 import {
+  getTaskCustomField,
   getTaskEnumFields,
   getTaskNumberFields,
   type TaskMatrixRow,
@@ -79,6 +80,7 @@ type TaskPricingMatrixProps = {
   rows: TaskMatrixRow[]
   usageSchema: BillingUsageSchema
   matchedRowIndex: number | null
+  onRemoveRow?: (index: number) => void
   onRowChange: (index: number, next: TaskMatrixRow) => void
   onFillColumn: (priceKey: string, value: number) => void
 }
@@ -175,6 +177,7 @@ type TaskMatrixTableProps = {
   firstRow: TaskMatrixRow
   allRowsFree: boolean
   matchedRowIndex: number | null
+  onRemoveRow?: (index: number) => void
   onRowChange: (index: number, next: TaskMatrixRow) => void
   onFillColumn: (priceKey: string, value: number) => void
   onPriceKeyDown: (
@@ -268,15 +271,20 @@ function TaskMatrixTable(props: TaskMatrixTableProps) {
             props.numberFields.every(
               ([field]) => !(entry.row.unitPrices[field] > 0)
             )
-          const rowLabel = taskPricingConditions(
-            Object.entries(entry.row.combination).map(([field, value]) => ({
-              field,
-              value,
-            })),
-            usageSchema,
-            i18n.language,
-            t
-          )
+          const isFallback =
+            Boolean(props.onRemoveRow) &&
+            Object.keys(entry.row.combination).length === 0
+          const rowLabel = isFallback
+            ? t('Default price')
+            : taskPricingConditions(
+                Object.entries(entry.row.combination).map(([field, value]) => ({
+                  field,
+                  value,
+                })),
+                usageSchema,
+                i18n.language,
+                t
+              )
           return (
             <TableRow
               key={`${rowLabel}:${entry.index}`}
@@ -288,11 +296,13 @@ function TaskMatrixTable(props: TaskMatrixTableProps) {
               {visibleEnumFields.map(([field]) => (
                 <TableCell key={field}>
                   <span className='break-words whitespace-normal'>
-                    {taskEnumLabel(
-                      usageSchema[field],
-                      entry.row.combination[field],
-                      i18n.language
-                    )}
+                    {isFallback
+                      ? t('Default price')
+                      : taskEnumLabel(
+                          usageSchema[field],
+                          entry.row.combination[field],
+                          i18n.language
+                        )}
                   </span>
                 </TableCell>
               ))}
@@ -358,6 +368,17 @@ function TaskMatrixTable(props: TaskMatrixTableProps) {
                 />
               </TableCell>
               <TableCell className='px-1 text-center'>
+                {props.onRemoveRow && !isFallback && (
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='sm'
+                    aria-label={`${t('Remove tier')}: ${rowLabel}`}
+                    onClick={() => props.onRemoveRow?.(entry.index)}
+                  >
+                    <Trash2 aria-hidden='true' />
+                  </Button>
+                )}
                 {!props.allRowsFree && isFree ? (
                   <Tooltip>
                     <TooltipTrigger
@@ -460,7 +481,10 @@ function TaskMatrixGroup(props: TaskMatrixGroupProps) {
 export function TaskPricingMatrix(props: TaskPricingMatrixProps) {
   const { t } = useTranslation()
   const containerRef = useRef<HTMLDivElement>(null)
-  const enumFields = getTaskEnumFields(props.usageSchema)
+  const customField = getTaskCustomField(props.usageSchema)
+  const enumFields = customField
+    ? [customField]
+    : getTaskEnumFields(props.usageSchema)
   const numberFields = getTaskNumberFields(props.usageSchema)
   const entries = props.rows.map((row, index) => ({ row, index }))
   const firstRow = props.rows[0]
@@ -471,7 +495,8 @@ export function TaskPricingMatrix(props: TaskPricingMatrixProps) {
   )
   const firstEnumField = enumFields[0]
   const shouldGroup =
-    props.rows.length > TASK_MATRIX_GROUP_THRESHOLD && Boolean(firstEnumField)
+    props.rows.length > TASK_MATRIX_GROUP_THRESHOLD &&
+    Boolean(firstEnumField?.[1].enum)
   const [openGroups, setOpenGroups] = useState<string[]>(() => {
     const firstGroupValue = firstEnumField?.[1].enum?.[0]
     return firstGroupValue ? [firstGroupValue] : []
@@ -562,6 +587,7 @@ export function TaskPricingMatrix(props: TaskPricingMatrixProps) {
             firstRow={firstRow}
             allRowsFree={allRowsFree}
             matchedRowIndex={props.matchedRowIndex}
+            onRemoveRow={props.onRemoveRow}
             onRowChange={props.onRowChange}
             onFillColumn={props.onFillColumn}
             onPriceKeyDown={handlePriceKeyDown}

@@ -2092,14 +2092,14 @@ func validateUsageFieldSchema(name string, field UsageFieldSchema) error {
 		}
 		return nil
 	}
-	if field.Type == "boolean" {
+	if field.Type == "boolean" || field.Type == "string" {
 		if field.Unit != "" {
-			return fmt.Errorf("plugin meta usageSchema field %q cannot combine boolean with unit", name)
+			return fmt.Errorf("plugin meta usageSchema field %q cannot combine %s with unit", name, field.Type)
 		}
 		return nil
 	}
 	if field.Type != "number" {
-		return fmt.Errorf("plugin meta usageSchema field %q type must be number or boolean", name)
+		return fmt.Errorf("plugin meta usageSchema field %q type must be number, boolean, or string", name)
 	}
 	if field.Unit != "second" && field.Unit != "count" && field.Unit != "token" && field.Unit != "credit" {
 		return fmt.Errorf("plugin meta usageSchema field %q unit must be second, count, token, or credit", name)
@@ -2201,7 +2201,19 @@ func validateUsageExamples(schema map[string]UsageFieldSchema, examples []UsageE
 	return nil
 }
 
+// ValidateUsageString checks the canonical key shared by usage examples and billing hooks.
+func ValidateUsageString(value any) error {
+	key, ok := value.(string)
+	if !ok || key == "" || strings.TrimSpace(key) != key || utf8.RuneCountInString(key) > 128 || asciiFold(key) != key {
+		return fmt.Errorf("usage string must be a trimmed key of 1 to 128 characters with lowercase ASCII letters")
+	}
+	return nil
+}
+
 func validateUsageExampleValue(value any, field UsageFieldSchema) error {
+	if field.Type == "string" {
+		return ValidateUsageString(value)
+	}
 	if len(field.Enum) > 0 {
 		text, ok := value.(string)
 		if !ok {

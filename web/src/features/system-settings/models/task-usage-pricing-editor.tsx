@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
@@ -54,7 +55,8 @@ import {
   createDefaultTaskMatrixConfig,
   evaluateTaskVisualConfig,
   generateTaskExprFromConfig,
-  getTaskEnumCombinations,
+  getTaskCustomField,
+  normalizeTaskTierKey,
   getTaskEnumFields,
   getTaskNumberFields,
   taskMatrixToTiers,
@@ -105,6 +107,9 @@ function TaskBillingPreview(props: TaskBillingPreviewProps) {
   const { t, i18n } = useTranslation()
   const enumFields = getTaskEnumFields(props.usageSchema)
   const numberFields = getTaskNumberFields(props.usageSchema)
+  const stringFields = Object.entries(props.usageSchema).filter(
+    ([, definition]) => definition.type === 'string'
+  )
   const result = props.config
     ? evaluateTaskVisualConfig(props.config, props.sample, props.usageSchema)
     : null
@@ -178,8 +183,31 @@ function TaskBillingPreview(props: TaskBillingPreviewProps) {
           />
         </Field>
       ) : null}
-      {enumFields.length + numberFields.length > 0 ? (
+      {enumFields.length + stringFields.length + numberFields.length > 0 ? (
         <div className='grid gap-3 sm:grid-cols-2'>
+          {stringFields.map(([field, definition]) => {
+            const label = taskPriceLabel(
+              definition.description,
+              field,
+              i18n.language
+            )
+            return (
+              <Field key={field} className='gap-1.5'>
+                <FieldLabel>{label}</FieldLabel>
+                <Input
+                  aria-label={label}
+                  value={props.sample[field] ?? ''}
+                  maxLength={128}
+                  onChange={(event) =>
+                    props.onSampleChange(
+                      field,
+                      normalizeTaskTierKey(event.target.value)
+                    )
+                  }
+                />
+              </Field>
+            )
+          })}
           {enumFields.map(([field, definition]) => {
             const items = (definition.enum ?? []).map((value) => ({
               value,
@@ -256,10 +284,16 @@ function TaskBillingPreview(props: TaskBillingPreviewProps) {
           <Badge variant='outline' className='text-xs'>
             {t('Current pricing conditions')}:{' '}
             {taskPricingConditions(
-              enumFields.map(([field]) => ({
-                field,
-                value: String(props.sample[field] ?? ''),
-              })),
+              [...enumFields, ...stringFields]
+                .filter(
+                  ([field]) =>
+                    props.sample[field] !== undefined &&
+                    props.sample[field] !== ''
+                )
+                .map(([field]) => ({
+                  field,
+                  value: String(props.sample[field] ?? ''),
+                })),
               props.usageSchema,
               i18n.language,
               t
@@ -314,7 +348,9 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   })
   const enumFields = getTaskEnumFields(props.usageSchema)
   const numberFields = getTaskNumberFields(props.usageSchema)
-  const combinations = getTaskEnumCombinations(props.usageSchema)
+  const customField = getTaskCustomField(props.usageSchema)
+  const [tierInput, setTierInput] = useState('')
+  const tierKey = normalizeTaskTierKey(tierInput)
   const visualTiers = taskMatrixToTiers({ rows: matrixRows }, props.usageSchema)
 
   let previewConfig: TaskVisualConfig | null = null
@@ -326,7 +362,7 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       props.usageSchema
     )
     if (generatedExpression) previewConfig = { tiers: visualTiers }
-    const nextMatchedRowIndex = combinations.findIndex((combination) =>
+    const nextMatchedRowIndex = matrixRows.findIndex(({ combination }) =>
       Object.entries(combination).every(
         ([field, value]) => previewSample[field] === value
       )
@@ -353,6 +389,22 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
         props.usageSchema
       )
     )
+  }
+
+  const canAddTier = Boolean(
+    customField &&
+    tierKey &&
+    !matrixRows.some((row) => row.combination[customField[0]] === tierKey)
+  )
+  const addTier = () => {
+    const fallback = matrixRows.at(-1)
+    if (!canAddTier || !customField || !fallback) return
+    publishRows([
+      ...matrixRows.slice(0, -1),
+      { ...fallback, combination: { [customField[0]]: tierKey } },
+      fallback,
+    ])
+    setTierInput('')
   }
 
   const handleRowChange = (index: number, next: TaskMatrixRow) => {
@@ -482,14 +534,56 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       <div className='bg-muted/30 space-y-3 rounded-md border p-3'>
         {editorMode === 'visual' ? (
           <>
-            {enumFields.length > 0 ? (
+            {enumFields.length > 0 || customField ? (
               <div className='flex flex-col gap-3'>
                 <p className='text-muted-foreground text-xs'>
                   {t(
                     'Set prices for each set of conditions below. Cost = usage × unit price + additional charge. Token prices are per million tokens.'
                   )}
                 </p>
+                {customField && (
+                  <div className='flex items-end gap-2'>
+                    <Field className='max-w-64'>
+                      <FieldLabel>
+                        {taskPriceLabel(
+                          customField[1].description,
+                          customField[0],
+                          i18n.language
+                        )}
+                      </FieldLabel>
+                      <Input
+                        aria-label={t('Add tier')}
+                        value={tierInput}
+                        maxLength={128}
+                        onChange={(event) => setTierInput(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key === 'Enter' &&
+                            !event.nativeEvent.isComposing
+                          ) {
+                            event.preventDefault()
+                            addTier()
+                          }
+                        }}
+                      />
+                    </Field>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      disabled={!canAddTier}
+                      onClick={addTier}
+                    >
+                      {t('Add tier')}
+                    </Button>
+                  </div>
+                )}
                 <TaskPricingMatrix
+                  onRemoveRow={
+                    customField
+                      ? (index) =>
+                          publishRows(matrixRows.filter((_, i) => i !== index))
+                      : undefined
+                  }
                   currency={props.currency}
                   rows={matrixRows}
                   usageSchema={props.usageSchema}

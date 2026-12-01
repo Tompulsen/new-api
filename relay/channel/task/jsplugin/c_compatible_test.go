@@ -76,7 +76,11 @@ func TestCCompatibleVideoContract(t *testing.T) {
 	}, descriptor.Body)
 	var facts map[string]any
 	require.NoError(t, plugin.Engine.CallInto(t.Context(), &facts, "extractUsage", ctx))
-	assert.Equal(t, map[string]any{"seconds": float64(6)}, facts)
+	assert.Equal(t, map[string]any{"seconds": float64(6), "resolution": "768p"}, facts)
+	for _, value := range []any{4, "", "4K", " 4k ", strings.Repeat("a", 129)} {
+		_, _, err := New(plugin).validatedUsageRatios(map[string]any{"resolution": value})
+		require.Error(t, err, "invalid billing key %v", value)
+	}
 	for _, req := range []map[string]any{
 		{}, {"seconds": 0}, {"seconds": -1}, {"seconds": 3601}, {"seconds": 1.5}, {"seconds": true},
 		{"metadata": map[string]any{"duration": 1e30}}, {"seconds": 6, "metadata": "invalid"},
@@ -97,6 +101,21 @@ func TestCCompatibleVideoContract(t *testing.T) {
 		var request requestDescriptor
 		require.NoError(t, plugin.Engine.CallInto(t.Context(), &request, "buildSubmitRequest", ctx))
 		assert.Equal(t, map[string]any{"model": "second-video-model", "prompt": "waves", "seconds": float64(12), "resolution": "4K", "generate_audio": false, "frame_rate": float64(0)}, request.Body)
+		for _, tc := range []struct {
+			req  map[string]any
+			want any
+		}{
+			{map[string]any{"resolution": "4K", "metadata": map[string]any{"resolution": "720p"}}, "4k"},
+			{map[string]any{"metadata": map[string]any{"resolution_name": "8K"}}, "8k"},
+			{map[string]any{"size": "1920x1080"}, "1920x1080"},
+			{map[string]any{}, nil},
+		} {
+			tc.req["prompt"], tc.req["seconds"] = "waves", 6
+			ctx["requestBody"] = tc.req
+			var usage map[string]any
+			require.NoError(t, plugin.Engine.CallInto(t.Context(), &usage, "extractUsage", ctx))
+			assert.Equal(t, tc.want, usage["resolution"])
+		}
 	})
 	t.Run("multipart aliases decode with the same usage", func(t *testing.T) {
 		var intent map[string]any
@@ -685,6 +704,10 @@ func TestCCompatibleVideoUpscaling(t *testing.T) {
 			facts, err := adaptor.ExtractUsageFactsValidated(c, info)
 			require.NoError(t, err)
 			assert.Equal(t, float64(7), facts["seconds"], "client-supplied one-second reservation must be replaced")
+			assert.Equal(t, "1080p", facts["resolution"])
+			ratios, err := adaptor.EstimateBillingValidated(c, info)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]float64{"seconds": 7}, ratios)
 			assert.Equal(t, 1, request["seconds"], "the original hook input must not be mutated")
 			assert.Zero(t, uploads)
 			body, err := adaptor.BuildRequestBody(c, info)
@@ -706,8 +729,19 @@ func TestCCompatibleVideoUpscaling(t *testing.T) {
 			var settled map[string]any
 			require.NoError(t, plugin.Engine.CallInto(t.Context(), &settled, "extractUsageOnComplete", map[string]any{
 				"model": "client-upscale-alias", "upstreamModel": "DMC 视频超分", "state": map[string]any{"reference_video_seconds": 0},
-			}, nil, map[string]any{"seconds": 6.5}))
+			}, nil, map[string]any{"seconds": 6.5, "resolution": "4k"}))
 			assert.Equal(t, map[string]any{"seconds": 6.5}, settled)
+			snapshot := &billingexpr.BillingSnapshot{ExprString: `u("resolution") == "1080p" ? tier("1080p", u("seconds") * 0.3) : tier("base", u("seconds") * 0.1)`, TaskUsageBilling: true, ExprVersion: 1, QuotaPerUnit: 1, GroupRatio: 1, UsageFacts: facts}
+			reserved, _, err := service.EvaluateTaskCompletionUsage(snapshot, nil)
+			require.NoError(t, err)
+			assert.InDelta(t, 7*0.3, reserved.ActualQuotaBeforeGroup, 1e-12)
+			actual, _, err := service.EvaluateTaskCompletionUsage(snapshot, settled)
+			require.NoError(t, err)
+			assert.InDelta(t, 6.5*0.3, actual.ActualQuotaBeforeGroup, 1e-12)
+			snapshot.UsageFacts = map[string]any{"seconds": float64(7)}
+			legacy, _, err := service.EvaluateTaskCompletionUsage(snapshot, settled)
+			require.NoError(t, err)
+			assert.InDelta(t, 6.5*0.1, legacy.ActualQuotaBeforeGroup, 1e-12)
 		})
 	}
 	t.Run("upscaling aliases may decode without generation prompt", func(t *testing.T) {

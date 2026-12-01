@@ -86,6 +86,12 @@ func TestSmokeTestTaskExprValidatesDeclaredUsageVectors(t *testing.T) {
 			expectedError: "result must be finite and non-negative",
 		},
 		{
+			name:          "negative custom string tier",
+			schema:        map[string]jsplugin.UsageFieldSchema{"resolution": {Type: "string"}},
+			expression:    `u("resolution") == "custom" ? -1 : 0`,
+			expectedError: "result must be finite and non-negative",
+		},
+		{
 			name:          "negative enum combination",
 			schema:        videoSchema,
 			expression:    `u("mode") == "pro" && u("quality") == "hd" ? -1 : 0`,

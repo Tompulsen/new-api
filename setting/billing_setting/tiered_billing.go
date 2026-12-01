@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/expr-lang/expr/ast"
 	"github.com/samber/lo"
 )
 
@@ -247,7 +248,8 @@ func smokeTestExpr(exprStr string) error {
 // declared by its plugin. Literal u() keys must be declared; dynamic calls are
 // still exercised by the generated runtime vectors when possible.
 func SmokeTestTaskExpr(exprStr string, schema map[string]jsplugin.UsageFieldSchema) error {
-	if _, err := billingexpr.CompileFromCache(exprStr); err != nil {
+	program, err := billingexpr.CompileFromCache(exprStr)
+	if err != nil {
 		return err
 	}
 	if billingexpr.UsesFixedPricing(exprStr) {
@@ -262,7 +264,7 @@ func SmokeTestTaskExpr(exprStr string, schema map[string]jsplugin.UsageFieldSche
 		}
 	}
 
-	for _, usage := range taskUsageSmokeVectors(schema) {
+	for _, usage := range taskUsageSmokeVectors(schema, program.Node()) {
 		for _, request := range billingExprSmokeRequests() {
 			request.Usage = usage
 			result, _, err := billingexpr.RunExprWithRequest(exprStr, billingexpr.TokenParams{}, request)
@@ -282,7 +284,7 @@ type usageSmokeDimension struct {
 	values []any
 }
 
-func taskUsageSmokeVectors(schema map[string]jsplugin.UsageFieldSchema) []map[string]any {
+func taskUsageSmokeVectors(schema map[string]jsplugin.UsageFieldSchema, expression ast.Node) []map[string]any {
 	names := make([]string, 0, len(schema))
 	for name := range schema {
 		names = append(names, name)
@@ -297,6 +299,31 @@ func taskUsageSmokeVectors(schema map[string]jsplugin.UsageFieldSchema) []map[st
 			for index, value := range field.Enum {
 				values[index] = value
 			}
+			dimensions = append(dimensions, usageSmokeDimension{name: name, values: values})
+			continue
+		}
+		if field.Type == "string" {
+			// The empty key exercises the fallback. Also exercise the administrator's named tiers.
+			values := []any{""}
+			seen := map[string]bool{"": true}
+			ast.Find(expression, func(node ast.Node) bool {
+				comparison, ok := node.(*ast.BinaryNode)
+				if !ok || (comparison.Operator != "==" && comparison.Operator != "!=") {
+					return false
+				}
+				call, ok := comparison.Left.(*ast.CallNode)
+				value, literal := comparison.Right.(*ast.StringNode)
+				if !ok || !literal || len(call.Arguments) != 1 || seen[value.Value] {
+					return false
+				}
+				callee, fn := call.Callee.(*ast.IdentifierNode)
+				key, named := call.Arguments[0].(*ast.StringNode)
+				if fn && callee.Value == "u" && named && key.Value == name {
+					seen[value.Value] = true
+					values = append(values, value.Value)
+				}
+				return false
+			})
 			dimensions = append(dimensions, usageSmokeDimension{name: name, values: values})
 			continue
 		}

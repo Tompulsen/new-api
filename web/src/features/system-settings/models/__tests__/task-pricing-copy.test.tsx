@@ -135,6 +135,54 @@ it('shows localized enum choices while preserving raw values in generated billin
   expect(expression).not.toContain('Generate lyrics')
 })
 
+it('keeps manual resolution tiers per model, including equal prices and the fallback', async () => {
+  const user = userEvent.setup()
+  const onChange = vi.fn()
+  const base = 'tier("base", u("seconds") * 0.05)'
+  const editor = (model: string, expression: string) => (
+    <TaskUsagePricingEditor
+      key={model}
+      billingExpr={expression}
+      requestRuleExpr=''
+      usageSchema={{
+        seconds: { type: 'number', unit: 'second', description: 'Video price' },
+        resolution: { type: 'string', description: 'Output resolution' },
+      }}
+      onBillingExprChange={onChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+  const { rerender } = render(editor('model A', base))
+  expect(
+    screen.getByRole('textbox', { name: 'Video price: Default price' })
+  ).toHaveValue('0.05')
+  const add = screen.getByRole('button', { name: 'Add tier' })
+  const key = screen.getByRole('textbox', { name: 'Add tier' })
+  await user.type(key, '4K{Enter}')
+  await user.type(key, '4k')
+  expect(add).toBeDisabled()
+  const saved = onChange.mock.lastCall?.[0]
+  expect(saved).toBe(
+    `u("resolution") == "4k" ? tier("4k", u("seconds") * 0.05) : ${base}`
+  )
+  rerender(editor('model B', base))
+  expect(screen.queryByRole('button', { name: /Remove tier/ })).toBeNull()
+  rerender(editor('model A', saved))
+  const price = screen.getByRole('textbox', {
+    name: 'Video price: Output resolution: 4k',
+  })
+  await user.clear(price)
+  await user.type(price, '0.2')
+  const sample = screen.getByRole('textbox', { name: 'Output resolution' })
+  await user.type(sample, '4K')
+  expect(screen.getByText(/= \$1$/)).toBeVisible()
+  await user.clear(sample)
+  await user.type(sample, '8k')
+  expect(screen.getByText(/= \$0\.25$/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: /Remove tier/ }))
+  expect(onChange.mock.lastCall?.[0]).toBe(base)
+})
+
 function TaskPricingDraft(props: {
   expression: string
   onChange: (next: string) => void

@@ -30,7 +30,7 @@ export type PricingVendor = {
 export type BillingUsageUnit = 'second' | 'count' | 'token' | 'credit'
 
 export type BillingUsageFieldSchema = {
-  type?: 'number' | 'boolean'
+  type?: 'number' | 'boolean' | 'string'
   unit?: BillingUsageUnit
   unitLabel?: string | Record<string, string>
   enum?: string[]

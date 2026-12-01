@@ -355,9 +355,12 @@ function taskConditions(
     }
     if (definition.type === 'boolean') {
       if (!includeBoolean || typeof value !== 'boolean') return null
-    } else if (typeof value !== 'string' || !definition.enum) {
+    } else if (
+      typeof value !== 'string' ||
+      (!definition.enum && definition.type !== 'string')
+    ) {
       return null
-    } else if (!definition.enum.includes(value)) {
+    } else if (definition.enum && !definition.enum.includes(value)) {
       reachable = false
     }
     conditions.push({ field, value: String(value) })

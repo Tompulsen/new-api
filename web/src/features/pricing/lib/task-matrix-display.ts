@@ -25,6 +25,7 @@ import {
 } from './billing-expr'
 import { readConditionalTaskPricing } from './billing-expression/task-display'
 import {
+  getTaskCustomField,
   getTaskEnumFields,
   taskMatrixRowLabel,
   tryParseTaskMatrixConfig,
@@ -33,7 +34,7 @@ import {
 /**
  * Marketplace display helper: expand a recognized task matrix (flat/uniform
  * or a full enum partition) into one row per combination. Returns null when
- * the schema has no enum fields or the expression is not a recognized matrix,
+ * the schema has no editable dimension or the expression is not a recognized matrix,
  * so callers keep the raw parsed-tier display.
  */
 export function getTaskMatrixDisplayTiers(
@@ -41,7 +42,9 @@ export function getTaskMatrixDisplayTiers(
   schema: BillingUsageSchema | null | undefined
 ): ParsedTaskTier[] | null {
   if (!schema) return null
-  if (getTaskEnumFields(schema).length === 0) return null
+  if (!getTaskCustomField(schema) && getTaskEnumFields(schema).length === 0) {
+    return null
+  }
 
   const matrix = tryParseTaskMatrixConfig(expression, schema)
   if (!matrix) return null

@@ -42,6 +42,7 @@ function getUsageTypeLabelKey(
 ): string {
   if (type === 'number') return 'Number'
   if (type === 'boolean') return 'Boolean'
+  if (type === 'string') return 'Text'
   return 'Enum'
 }
 

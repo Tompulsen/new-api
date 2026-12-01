@@ -371,7 +371,9 @@ host before installing a plugin that declares profiles.
 
 Numeric facts are finite, non-negative values in the declared canonical unit
 (`second`, `count`, `token`, or `credit`); enum facts are exact strings from the
-declared value list. The schema description is display-only metadata and never
+declared value list. Open string conditions use the plugin's canonical key (1–128
+characters, ASCII letters lowercase). Each model can price selected keys and set a
+fallback for unmatched or absent keys. The schema description is display-only metadata and never
 affects evaluation. `token` is the host unit for upstream billing tokens (for
 example doubao `usage.completion_tokens`). `credit` is the host unit for vendor
 resource-pack units (for example kling `final_unit_deduction`). Both share the
@@ -420,7 +422,7 @@ The tier body is an optional non-negative constant plus one or more
 canonical scaled shape `u("<field>") * <dollars per 1M tokens> / 1000000`.
 Credit, second, and count fields keep the bare `u("<field>") * <unit price>`
 shape. Tier conditions are equality checks
-between declared enum fields and values, optionally joined by `&&`, with
+between declared enum or open string fields and values, optionally joined by `&&`, with
 chained ternaries following the same ordering rules as token tiers. Numeric
 range tiers are not part of the current canonical shape. Request rules after
 `|||` remain orthogonal and use the same syntax as token expressions.
@@ -429,7 +431,8 @@ Before saving, the host compiles every expression, rejects literal `u()` keys
 that the selected task plugin did not declare, and smoke-tests usage vectors.
 Every numeric field is exercised at 0, 1, and its host-owned unit ceiling
 (`second` 3600, `count` 128, `token`/`credit` int32 max). Enum values are exercised as a
-Cartesian product. Smoke vectors are capped at
+Cartesian product. Open string fields exercise the fallback and the literal keys
+in comparisons such as `u("resolution") == "4k"`. Smoke vectors are capped at
 64, reducing oversized enum dimensions to their first and last values. Every
 evaluated result must be finite and non-negative.
 

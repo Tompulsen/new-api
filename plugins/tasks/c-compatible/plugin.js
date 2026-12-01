@@ -4,7 +4,7 @@ export const meta = {
   name: "C兼容",
   icon: "text:C",
   description: { en: "Asynchronous video generation and source video processing", zh: "异步视频生成与源视频处理" },
-  version: "1.0.4",
+  version: "1.1.0",
   author: { name: "QuantumNous" },
   models: [],
   fetchMode: "per_task",
@@ -17,9 +17,10 @@ export const meta = {
     },
   },
   usageSchema: {
+    resolution: { type: "string", description: { en: "Output video resolution", zh: "输出视频分辨率" } },
     seconds: { type: "number", unit: "second", description: { en: "Video generation or processing unit price", zh: "视频生成或处理单价" } },
   },
-  usageExamples: [{ label: "6s", facts: { seconds: 6 } }],
+  usageExamples: [{ label: "720p · 6s", facts: { resolution: "720p", seconds: 6 } }],
 };
 
 function object(value) {
@@ -95,7 +96,7 @@ function videoRequest(req, files, model, decoding = false) {
   const removal = operation === "remove-subtitles" || operation === "remove-watermark";
   const body = { model };
   if (operation && req.prompt !== undefined) {
-    if (typeof req.prompt !== "string" || req.prompt.length > 24000 || new TextEncoder().encode(req.prompt).length > 24000)
+    if (typeof req.prompt !== "string" || req.prompt.length > 24000 || new globalThis.TextEncoder().encode(req.prompt).length > 24000)
       throw new Error("video processing prompt must be text no longer than 24000 UTF-8 bytes");
     if (req.prompt.trim()) body.prompt = req.prompt;
   }
@@ -268,17 +269,19 @@ export function parseSubmitResponse(ctx, response) {
 export function extractUsage(ctx) {
   const model = ctx.upstreamModel || ctx.model;
   const body = videoRequest(ctx.requestBody, ctx.files, model);
+  const output = body.resolution || body.size;
+  const facts = output ? { resolution: output.replace(/[A-Z]/g, c => c.toLowerCase()) } : {};
   if (!videoOperation(model)) {
     const referenceSeconds = measuredReferenceSeconds(ctx);
     if (body.input_videos && referenceSeconds <= 0)
       throw new Error("video references require a measured source duration before billing");
-    return { seconds: billedVideoSeconds(body.seconds, referenceSeconds) };
+    return { ...facts, seconds: billedVideoSeconds(body.seconds, referenceSeconds) };
   }
   // The host replaces this billing-only field with the measured source duration before reservation.
   const seconds = Number(ctx.requestBody.seconds);
   if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 3600)
     throw new Error("video processing requires a measured source duration no greater than 3600 seconds");
-  return { seconds };
+  return { ...facts, seconds };
 }
 
 export function extractUsageOnComplete(task, result, body) {

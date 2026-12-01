@@ -85,6 +85,20 @@ export function getTaskEnumFields(
     .sort(([left], [right]) => left.localeCompare(right))
 }
 
+// An open list has one row per configured key and an unconditional last row.
+export function getTaskCustomField(schema: BillingUsageSchema) {
+  const dimensions = Object.entries(schema).filter(
+    ([, field]) => field.type !== 'number'
+  )
+  if (dimensions.length === 1 && dimensions[0][1].type === 'string') {
+    return dimensions[0]
+  }
+}
+
+export function normalizeTaskTierKey(key: string): string {
+  return key.trim().replaceAll(/[A-Z]/g, (letter) => letter.toLowerCase())
+}
+
 export function getTaskEnumCombinations(
   schema: BillingUsageSchema | null | undefined
 ): Record<string, string>[] {
@@ -157,7 +171,7 @@ export function taskMatrixToTiers(
         ([field]) => row.unitPrices[field] === firstRow.unitPrices[field]
       )
   )
-  if (isUniform) {
+  if (isUniform && !getTaskCustomField(schema)) {
     return [
       {
         label: 'base',
@@ -197,7 +211,6 @@ export function tryParseTaskMatrixConfig(
   if (tiers.length === 0) return null
 
   const numberFields = getTaskNumberFields(schema)
-  const combinations = getTaskEnumCombinations(schema)
   const fallbackTier = tiers.at(-1)
   if (!fallbackTier || fallbackTier.conditions.length !== 0) return null
 
@@ -206,7 +219,40 @@ export function tryParseTaskMatrixConfig(
     if (fields.size !== tier.conditions.length) return null
   }
 
-  const rows = combinations.map((combination) => {
+  const customField = getTaskCustomField(schema)?.[0]
+  if (customField) {
+    if (
+      tiers
+        .slice(0, -1)
+        .some(
+          ({ conditions }) =>
+            conditions.length !== 1 ||
+            conditions[0].field !== customField ||
+            !conditions[0].value ||
+            normalizeTaskTierKey(conditions[0].value) !== conditions[0].value ||
+            [...conditions[0].value].length > 128
+        )
+    ) {
+      return null
+    }
+    return {
+      rows: tiers.map((tier) => ({
+        combination: Object.fromEntries(
+          tier.conditions.map(({ field, value }) => [field, value])
+        ),
+        constant: tier.constant,
+        unitPrices: { ...tier.unitPrices },
+      })),
+    }
+  }
+  if (
+    tiers.some((tier) =>
+      tier.conditions.some(({ field }) => schema[field]?.type === 'string')
+    )
+  ) {
+    return null
+  }
+  const rows = getTaskEnumCombinations(schema).map((combination) => {
     // Conditions only constrain the fields they mention. Preserve the original
     // first-match order when several branches cover the same combination.
     const tier =
@@ -330,8 +376,10 @@ export function normalizeTaskVisualConfig(
       const constant = Number(tier.constant)
       return {
         label: tier.label || (index === 0 ? 'base' : `tier_${index + 1}`),
-        conditions: (tier.conditions ?? []).filter((condition) =>
-          enumFields.get(condition.field)?.includes(condition.value)
+        conditions: (tier.conditions ?? []).filter(
+          (condition) =>
+            schema[condition.field]?.type === 'string' ||
+            enumFields.get(condition.field)?.includes(condition.value)
         ),
         constant: Number.isFinite(constant) && constant >= 0 ? constant : 0,
         unitPrices,

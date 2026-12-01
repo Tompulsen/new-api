@@ -2157,6 +2157,9 @@ func (a *TaskAdaptor) validatedCompletionUsageFacts(facts any, models ...string)
 }
 
 func validateUsageValue(value any, schema pluginruntime.UsageFieldSchema) (float64, error) {
+	if schema.Type == "string" {
+		return 0, pluginruntime.ValidateUsageString(value)
+	}
 	if len(schema.Enum) > 0 {
 		text, ok := value.(string)
 		if !ok {

@@ -44,6 +44,19 @@ const numberOnlySchema: BillingUsageSchema = {
   seconds: { type: 'number', unit: 'second' },
 }
 
+test('displays configured resolution prices and an independent unmatched price', () => {
+  const tiers = getTaskPricingDisplayTiers(
+    'u("resolution") == "4k" ? tier("4k", u("seconds") * 0.2) : tier("base", u("seconds") * 0.05)',
+    { ...numberOnlySchema, resolution: { type: 'string' } }
+  )
+  expect(
+    tiers.map(({ conditions, unitPrices }) => [conditions, unitPrices.seconds])
+  ).toEqual([
+    [[{ field: 'resolution', value: '4k' }], 0.2],
+    [[], 0.05],
+  ])
+})
+
 describe('conditional task price display', () => {
   const schema: BillingUsageSchema = {
     seconds: { type: 'number', unit: 'second' },
