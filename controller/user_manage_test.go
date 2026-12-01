@@ -70,7 +70,8 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 		}
 	})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.QXChatIdentity{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
-	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
+	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
+	require.NoError(t, model.MigrateLogMetadata())
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
 		versionQuery = "SELECT sqlite_version()"

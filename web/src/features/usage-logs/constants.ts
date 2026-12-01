@@ -60,6 +60,7 @@ export const LOG_TYPE_ENUM = {
   ERROR: 5,
   REFUND: 6,
   LOGIN: 7,
+  COMMUNITY_REWARD: 8,
 } as const
 
 /**
@@ -92,6 +93,11 @@ export const TIME_RANGE_PRESETS = [
 export const LOG_TYPES = [
   { value: 0, label: 'Unknown', color: 'default' },
   { value: 1, label: 'Top-up', color: 'cyan' },
+  {
+    value: LOG_TYPE_ENUM.COMMUNITY_REWARD,
+    label: 'Community rewards',
+    color: 'pink',
+  },
   { value: 2, label: 'Consume', color: 'green' },
   { value: 3, label: 'Manage', color: 'orange' },
   { value: 4, label: 'System', color: 'purple' },

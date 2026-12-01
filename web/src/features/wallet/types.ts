@@ -297,6 +297,8 @@ export interface UserWalletData {
  */
 export type TopupStatus = 'success' | 'pending' | 'expired'
 
+export type BillingCategory = 'gateway' | 'community'
+
 /**
  * Topup billing record
  */
@@ -314,6 +316,8 @@ export interface TopupRecord {
   /** Payment method type */
   payment_method: string
   payment_provider?: string
+  reward_points?: string
+  reward_expires_at?: number
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */

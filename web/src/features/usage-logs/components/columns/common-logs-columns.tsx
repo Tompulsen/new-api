@@ -53,7 +53,7 @@ import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { LOG_TYPE_ALL_VALUE } from '../../constants'
+import { LOG_TYPE_ALL_VALUE, LOG_TYPE_ENUM } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
   formatModelName,
@@ -139,7 +139,12 @@ function buildTypeDetailSegments(
   usageSchema?: BillingUsageSchema
 ): DetailSegment[] {
   // Top-up, audit, and login logs can carry a localized operation descriptor.
-  if (log.type === 1 || log.type === 3 || log.type === 7) {
+  if (
+    log.type === 1 ||
+    log.type === 3 ||
+    log.type === 7 ||
+    log.type === LOG_TYPE_ENUM.COMMUNITY_REWARD
+  ) {
     const text = renderAuditContent(other, t) ?? renderLogContent(other, t)
     return text ? [{ text }] : []
   }

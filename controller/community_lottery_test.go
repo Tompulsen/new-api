@@ -631,6 +631,19 @@ func TestCommunityLotteryExactPoints(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, communityLotteryRewardCall(t, "/api/community-sso/lottery/charity", body).Code)
 	delete(body, "points")
 	assert.Equal(t, http.StatusConflict, communityLotteryRewardCall(t, "/api/community-sso/lottery/charity", body).Code)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Find(&logs).Error)
+	require.Len(t, logs, 1, "retries and rejected requests must not add another reward log")
+	assert.Equal(t, model.LogTypeCommunityReward, logs[0].Type)
+	var metadata struct {
+		TradeNo   string `json:"trade_no"`
+		Points    string `json:"points"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &metadata))
+	assert.Equal(t, receipt.TradeNo, metadata.TradeNo)
+	assert.Equal(t, result.Receipt.Points, metadata.Points)
+	assert.Equal(t, result.Receipt.ExpiresAt, metadata.ExpiresAt)
 	var lots, grants int64
 	require.NoError(t, model.DB.Model(&model.UnifiedWalletLot{}).Count(&lots).Error)
 	require.NoError(t, model.DB.Model(&model.UnifiedWalletEntry{}).Where("event = ?", "grant").Count(&grants).Error)

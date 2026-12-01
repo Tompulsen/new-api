@@ -62,6 +62,7 @@ async function chineseTranslator() {
           Channel: '渠道',
           Consume: '消费',
           'Top-up': '充值',
+          'Community rewards': '社区奖励',
           Yes: '是',
           'Recharged {{amount}}': '充值 {{amount}}',
         },
@@ -161,5 +162,15 @@ describe('usage log CSV export', () => {
     expect(
       toCsvLine(['=HYPERLINK("x")', '-12.5', '+cmd', 'a"b', 'two\nlines'])
     ).toBe(`"'=HYPERLINK(""x"")","-12.5","'+cmd","a""b","two\nlines"\r\n`)
+  })
+
+  test('community rewards export with their own type and without a consumption cost', async () => {
+    const t = await chineseTranslator()
+    const header = getLogCsvHeader(false, t)
+    const reward = { ...consumeLog, type: 8, content: '250 points' }
+    const row = getLogCsvRow(reward, false, t)
+    expect(row[header.indexOf('Type')]).toBe('社区奖励')
+    expect(row[header.indexOf('Cost')]).toBe('')
+    expect(row[header.indexOf('Details')]).toBe('250 points')
   })
 })

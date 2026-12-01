@@ -64,11 +64,17 @@ import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatTimestampToDate,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
+import { LOG_TYPE_ENUM } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
   parseLogOther,
@@ -532,6 +538,8 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const isRefund = props.log.type === 6
   const isConsume = props.log.type === 2
   const isTopup = props.log.type === 1
+  const isCommunityReward = props.log.type === LOG_TYPE_ENUM.COMMUNITY_REWARD
+  const hasReceipt = isTopup || isCommunityReward
   const isManage = props.log.type === 3
   const isSubscription = other?.billing_source === 'subscription'
   const isTieredBilling =
@@ -552,7 +560,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
   const topupAuditFields =
-    isTopup && props.isAdmin && adminInfo
+    hasReceipt && props.isAdmin && adminInfo
       ? ([
           adminInfo.payment_method && {
             label: t('Order Payment Method'),
@@ -582,7 +590,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
       : []
   const showLegacyTopupWarning = isTopup && props.isAdmin && !adminInfo
   const showTopupAuditSection =
-    isTopup &&
+    hasReceipt &&
     props.isAdmin &&
     (topupAuditFields.length > 0 || showLegacyTopupWarning)
   const manageOperator = (() => {
@@ -702,6 +710,25 @@ export function DetailsDialog(props: DetailsDialogProps) {
       <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
+          {hasReceipt && other?.trade_no && (
+            <AuditDetailFields
+              fields={[
+                {
+                  label: t('Order number'),
+                  value: other.trade_no,
+                  copyable: true,
+                },
+              ]}
+            />
+          )}
+          {isCommunityReward &&
+            other?.expires_at != null &&
+            other.expires_at > 0 && (
+              <DetailRow
+                label={t('Expires at')}
+                value={formatTimestampToDate(other.expires_at)}
+              />
+            )}
           {props.log.request_id && (
             <DetailRow
               label={t('Request ID')}
@@ -1010,12 +1037,16 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         ) : null}
 
-        {/* Top-up audit info (type=1, admin only) */}
+        {/* Receipt audit info (admin only) */}
         {showTopupAuditSection && (
           <DetailSection
             icon={<ShieldCheck className='size-3.5' aria-hidden='true' />}
             iconTone='success'
-            label={t('Top-up Audit Info')}
+            label={
+              isCommunityReward
+                ? t('Operation Audit Info')
+                : t('Top-up Audit Info')
+            }
           >
             {topupAuditFields.map((field) => (
               <DetailRow

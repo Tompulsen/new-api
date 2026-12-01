@@ -1753,7 +1753,21 @@
         "tags": [
           "用户管理"
         ],
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "category",
+            "in": "query",
+            "description": "按记录来源筛选。gateway 为网关充值，community 为社区奖励。省略时返回全部来源。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "gateway",
+                "community"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",
@@ -2171,7 +2185,21 @@
         "tags": [
           "充值"
         ],
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "category",
+            "in": "query",
+            "description": "按记录来源筛选。gateway 为网关充值，community 为社区奖励。省略时返回全部来源。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "gateway",
+                "community"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",
@@ -4305,6 +4333,15 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "按日志类型筛选。0 或省略表示全部，1 表示充值，8 表示社区奖励（包括来源可确认的历史奖励日志）。",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -4451,7 +4488,17 @@
         "tags": [
           "日志"
         ],
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "按日志类型筛选。0 或省略表示全部，1 表示充值，8 表示社区奖励（包括来源可确认的历史奖励日志）。",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",

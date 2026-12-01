@@ -30,7 +30,7 @@ import {
   completeOrder,
   isApiSuccess,
 } from '../api'
-import type { TopupRecord } from '../types'
+import type { BillingCategory, TopupRecord } from '../types'
 
 // ============================================================================
 // Billing History Hook
@@ -43,7 +43,10 @@ interface UseBillingHistoryOptions {
   initialPageSize?: number
 }
 
-export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
+export function useBillingHistory(
+  category: BillingCategory,
+  options: UseBillingHistoryOptions = {}
+) {
   const { initialPage = 1, initialPageSize = 10 } = options
   const isAdmin = useIsAdmin()
 
@@ -65,8 +68,13 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
     setLoading(true)
     try {
       const response = isAdmin
-        ? await getAllBillingHistory(page, pageSize, debouncedKeyword)
-        : await getUserBillingHistory(page, pageSize, debouncedKeyword)
+        ? await getAllBillingHistory(page, pageSize, category, debouncedKeyword)
+        : await getUserBillingHistory(
+            page,
+            pageSize,
+            category,
+            debouncedKeyword
+          )
 
       if (requestId !== requestIdRef.current) return
 
@@ -88,7 +96,7 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
         setLoading(false)
       }
     }
-  }, [debouncedKeyword, isAdmin, page, pageSize])
+  }, [category, debouncedKeyword, isAdmin, page, pageSize])
 
   /**
    * Complete a pending order (admin only)
@@ -151,6 +159,9 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
     if (keyword !== debouncedKeyword) return
 
     fetchBillingHistory()
+    return () => {
+      requestIdRef.current += 1
+    }
   }, [debouncedKeyword, fetchBillingHistory, keyword])
 
   return {

@@ -102,6 +102,7 @@ it('marks only retired log types as deprecated while keeping historical filters 
   for (const label of [
     'All Types',
     'Top-up',
+    'Community rewards',
     'Consume',
     'System',
     'Error',
@@ -126,5 +127,13 @@ it('marks only retired log types as deprecated while keeping historical filters 
   await userEvent.click(screen.getByRole('button', { name: 'Search' }))
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ type: ['7'], page: 1 })
+  )
+  await userEvent.click(screen.getByRole('combobox', { name: 'Type' }))
+  await userEvent.click(
+    screen.getByRole('option', { name: 'Community rewards' })
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ type: ['8'], page: 1 })
   )
 })

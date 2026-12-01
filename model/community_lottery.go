@@ -319,11 +319,21 @@ func CreditCommunityLottery(userID int, reference string, cents int64, rewards .
 			// shortcut: existing top-up cache synchronization can wait for cache expiry after a crash; replay must never apply a second delta.
 			syncCreditUserQuotaCache(userID, quota, "community lottery")
 		}
-		if reward.Points > 0 {
-			RecordTopupLog(userID, common.NewMessage("Community welfare reward: {{points}} points", map[string]any{"points": reward.Points}), "", "community_lottery", "community_lottery")
-		} else {
-			RecordTopupLog(userID, common.NewMessage("Community lottery reward: {{amount}} USD", map[string]any{"amount": decimal.NewFromInt(cents).Div(decimal.NewFromInt(100)).StringFixed(2)}), "", "community_lottery", "community_lottery")
+		other := NewLogOther()
+		other.SetPublic("trade_no", receipt.TradeNo)
+		if receipt.LotteryCredit.ExpiresAt > 0 {
+			other.SetPublic("expires_at", receipt.LotteryCredit.ExpiresAt)
 		}
+		if receipt.LotteryCredit.Points != "" {
+			other.SetPublic("points", receipt.LotteryCredit.Points)
+		}
+		var content *common.Message
+		if receipt.LotteryCredit.RequestedPoints > 0 {
+			content = common.NewMessage("Community welfare reward: {{points}} points", map[string]any{"points": receipt.LotteryCredit.Points})
+		} else {
+			content = common.NewMessage("Community lottery reward: {{amount}} USD", map[string]any{"amount": decimal.NewFromInt(receipt.Amount).Div(decimal.NewFromInt(100)).StringFixed(2)})
+		}
+		recordPaymentLog(userID, LogTypeCommunityReward, content, "", communityRewardSource, communityRewardSource, other)
 	}
 	return &receipt, alreadyDone, nil
 }

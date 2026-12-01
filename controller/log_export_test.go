@@ -207,9 +207,27 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
 			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
-			if tc.kind == "clickhouse" {
+			if tc.kind == "postgres" {
+				// Upgrade a store that already contains pre-classification records.
+				require.NoError(t, db.AutoMigrate(&model.Log{}))
+				require.NoError(t, db.Create(&model.Log{Type: model.LogTypeTopup, RequestId: "before-upgrade", Other: legacyRewardMetadata}).Error)
+			}
+			if tc.kind == "clickhouse" || tc.kind == "postgres" {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
+				connection, err := model.LOG_DB.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, connection.Close()) })
+				if tc.kind == "postgres" {
+					// The same migration is safe when a shared log DB is reopened.
+					t.Setenv("LOG_SQL_DSN", "")
+					require.NoError(t, model.InitLogDB())
+					rows, total, err := model.GetAllLogs(model.LogFilter{Type: model.LogTypeCommunityReward, RequestId: "before-upgrade"}, 0, 10)
+					require.NoError(t, err)
+					require.EqualValues(t, 1, total)
+					require.Len(t, rows, 1)
+					assert.Equal(t, model.LogTypeCommunityReward, rows[0].Type)
+				}
 			} else {
 				require.NoError(t, db.AutoMigrate(&model.Log{}))
 			}
@@ -245,8 +263,99 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
+			t.Run("community_rewards", func(t *testing.T) { checkCommunityRewardLogHistory(t, now) })
 		})
 	}
+}
+
+const legacyRewardMetadata = `{"admin_info":{"payment_method":"community_lottery","callback_payment_method":"community_lottery"}}`
+
+func checkCommunityRewardLogHistory(t *testing.T, now int64) {
+	t.Helper()
+	const legacy = legacyRewardMetadata
+	const privateToken = 501
+	fixtures := []struct {
+		id    string
+		typ   int
+		other string
+	}{
+		{"old", model.LogTypeTopup, legacy},
+		{"new", model.LogTypeCommunityReward, `{"trade_no":"draw_42","points":"617"}`},
+		{"escaped", model.LogTypeTopup, strings.ReplaceAll(legacy, "community_lottery", `\u0063ommunity_lottery`)},
+		{"partial", model.LogTypeTopup, `{"admin_info":{"payment_method":"community_lottery"}}`},
+		{"invalid", model.LogTypeTopup, legacy + " trailing garbage"},
+		{"case", model.LogTypeTopup, strings.Replace(legacy, "payment_method", "PAYMENT_METHOD", 1)},
+		{"gateway", model.LogTypeTopup, strings.Replace(legacy, "community_lottery", "stripe", 1)},
+		{"value-case", model.LogTypeTopup, strings.Replace(legacy, "community_lottery", "COMMUNITY_LOTTERY", 1)},
+		{"nested", model.LogTypeTopup, `{"example":` + legacy + `}`},
+		{"empty", model.LogTypeTopup, ""},
+	}
+	const owner = 501
+	base := now - 120
+	for i, f := range fixtures {
+		require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: owner, Username: "reward-owner", TokenId: privateToken, CreatedAt: base + int64(i), Type: f.typ, Other: f.other, RequestId: f.id}).Error)
+	}
+	require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: owner + 1, CreatedAt: base, Type: model.LogTypeCommunityReward, RequestId: "other-owner"}).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: owner, Username: "reward-owner", CreatedAt: base - 1, Type: model.LogTypeTopup, Other: legacy, RequestId: "outside"}).Error)
+	rangeQuery := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", base, now)
+	rewardIDs := []any{"escaped", "new", "old"}
+	topupIDs := []any{"empty", "nested", "value-case", "gateway", "case", "invalid", "partial"}
+	checkPublic := func(other string) {
+		t.Helper()
+		if other != "" {
+			var fields map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(other, &fields))
+			assert.NotContains(t, fields, "admin_info")
+		}
+	}
+	for _, access := range []struct {
+		list, export gin.HandlerFunc
+		id, role     int
+		extra        string
+	}{
+		{GetUserLogs, ExportUserLogs, owner, common.RoleCommonUser, ""},
+		{GetAllLogs, ExportAllLogs, owner + 2, common.RoleAdminUser, "&username=reward-owner"},
+	} {
+		query := rangeQuery + access.extra
+		for _, category := range []struct {
+			typ int
+			ids []any
+		}{{model.LogTypeCommunityReward, rewardIDs}, {model.LogTypeTopup, topupIDs}} {
+			filter := query + fmt.Sprintf("&type=%d", category.typ)
+			page := callLogHandler(t, access.list, access.id, access.role, filter+"&page_size=1&p=2")[0]
+			require.Equal(t, true, page["success"], page)
+			data := page["data"].(map[string]any)
+			require.EqualValues(t, len(category.ids), data["total"])
+			items := data["items"].([]any)
+			require.Len(t, items, 1)
+			assert.Equal(t, category.ids[1], items[0].(map[string]any)["request_id"])
+			lines := callLogHandler(t, access.export, access.id, access.role, filter)
+			require.Equal(t, category.ids, exportedRequestIds(lines))
+			for _, row := range lines[:len(lines)-1] {
+				assert.EqualValues(t, category.typ, row["type"])
+				if access.role == common.RoleCommonUser {
+					checkPublic(row["other"].(string))
+				}
+			}
+		}
+		unfiltered := callLogHandler(t, access.export, access.id, access.role, query+"&request_id=old")
+		require.Len(t, unfiltered, 2)
+		assert.EqualValues(t, model.LogTypeCommunityReward, unfiltered[0]["type"])
+	}
+	tokenLogs, err := model.GetLogByTokenId(privateToken)
+	require.NoError(t, err)
+	require.Len(t, tokenLogs, len(fixtures))
+	for _, row := range tokenLogs {
+		if row.RequestId == "old" || row.RequestId == "escaped" || row.RequestId == "new" {
+			assert.Equal(t, model.LogTypeCommunityReward, row.Type)
+		} else {
+			assert.Equal(t, model.LogTypeTopup, row.Type)
+		}
+		checkPublic(row.Other)
+	}
+	var stored int
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "old").Pluck("type", &stored).Error)
+	assert.Equal(t, model.LogTypeTopup, stored)
 }
 
 func TestLogExportRules(t *testing.T) {

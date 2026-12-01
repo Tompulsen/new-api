@@ -81,14 +81,15 @@ type Log struct {
 
 // don't use iota, avoid change log type value
 const (
-	LogTypeUnknown = 0
-	LogTypeTopup   = 1
-	LogTypeConsume = 2
-	LogTypeManage  = 3
-	LogTypeSystem  = 4
-	LogTypeError   = 5
-	LogTypeRefund  = 6
-	LogTypeLogin   = 7
+	LogTypeUnknown         = 0
+	LogTypeTopup           = 1
+	LogTypeConsume         = 2
+	LogTypeManage          = 3
+	LogTypeSystem          = 4
+	LogTypeError           = 5
+	LogTypeRefund          = 6
+	LogTypeLogin           = 7
+	LogTypeCommunityReward = 8
 )
 
 func ensureLogRequestId(log *Log) {
@@ -141,7 +142,7 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = selectDisplayLogType(LOG_DB, LogTypeUnknown).Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -251,8 +252,11 @@ func RecordOperationAuditLog(logUserId, actorRole int, content string, ip string
 }
 
 func RecordTopupLog(userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
+	recordPaymentLog(userId, LogTypeTopup, content, callerIp, paymentMethod, callbackPaymentMethod, NewLogOther())
+}
+
+func recordPaymentLog(userId, logType int, content *common.Message, callerIp, paymentMethod, callbackPaymentMethod string, other *LogOther) {
 	username, _ := GetUsernameById(userId, false)
-	other := NewLogOther()
 	other.MergeAdmin(map[string]any{
 		"server_ip":               common.GetIp(),
 		"node_name":               common.NodeName,
@@ -265,7 +269,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 		UserId:    userId,
 		Username:  username,
 		CreatedAt: common.GetTimestamp(),
-		Type:      LogTypeTopup,
+		Type:      logType,
 		Content:   other.setContent([]*common.Message{content}),
 		Ip:        callerIp,
 		Other:     other.JSONString(),
@@ -494,7 +498,9 @@ type LogFilter struct {
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	var err error
-	if f.Type != LogTypeUnknown {
+	if f.Type == LogTypeTopup || f.Type == LogTypeCommunityReward {
+		tx = filterRewardType(tx, f.Type)
+	} else if f.Type != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", f.Type)
 	}
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
@@ -540,7 +546,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	err = selectDisplayLogType(tx, filter.Type).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -607,7 +613,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	err = selectDisplayLogType(tx, filter.Type).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
@@ -630,7 +636,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 		visibility = logOtherVisibilityRoot
 	}
 	channelNames := make(map[int]string)
-	return streamLogs(tx, "logs.created_at desc, logs.id desc", func(log *Log) error {
+	return streamLogs(selectDisplayLogType(tx, filter.Type), "logs.created_at desc, logs.id desc", func(log *Log) error {
 		if log.ChannelId != 0 {
 			name, ok := channelNames[log.ChannelId]
 			if !ok {
@@ -654,7 +660,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		return err
 	}
 	count := 0
-	return streamLogs(tx, "logs.id desc", func(log *Log) error {
+	return streamLogs(selectDisplayLogType(tx, filter.Type), "logs.id desc", func(log *Log) error {
 		count++
 		log.Id = count
 		log.ChannelName = ""
@@ -672,9 +678,10 @@ func streamLogs(tx *gorm.DB, order string, fn func(*Log) error) error {
 		return err
 	}
 	defer rows.Close()
+	scanner := tx.Session(&gorm.Session{})
 	for rows.Next() {
 		var log Log
-		if err := LOG_DB.ScanRows(rows, &log); err != nil {
+		if err := scanner.ScanRows(rows, &log); err != nil {
 			return err
 		}
 		if err := fn(&log); err != nil {

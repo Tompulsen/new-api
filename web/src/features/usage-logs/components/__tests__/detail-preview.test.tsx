@@ -149,6 +149,43 @@ test('keeps log details open when the parent refreshes with unchanged data', asy
 })
 
 test.each([
+  ['community_lottery_abc_0', true],
+  [undefined, false],
+] as const)(
+  'reward details expose a copyable order only when it is recorded (%s)',
+  async (tradeNo, hasOrder) => {
+    const preview = renderPreview(
+      {
+        trade_no: tradeNo,
+        expires_at: hasOrder ? 1893456000 : undefined,
+        content_parts: [
+          {
+            key: 'Community welfare reward: {{points}} points',
+            params: { points: 250 },
+          },
+        ],
+      },
+      false,
+      8
+    )
+    expect(preview).toHaveTextContent('250')
+    fireEvent.click(preview)
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('Community rewards')).toBeVisible()
+    const copy = dialog.queryByRole('button', { name: /Copy Order number/i })
+    if (hasOrder) {
+      expect(dialog.getByText(tradeNo)).toBeVisible()
+      expect(copy).toBeVisible()
+      expect(dialog.getByText('Expires at')).toBeVisible()
+    } else {
+      expect(dialog.queryByText('Order number')).toBeNull()
+      expect(dialog.queryByText('Expires at')).toBeNull()
+      expect(copy).toBeNull()
+    }
+  }
+)
+
+test.each([
   {
     name: 'fixed expression zero price',
     other: {

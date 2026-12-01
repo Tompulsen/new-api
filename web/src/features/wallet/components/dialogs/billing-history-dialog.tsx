@@ -16,10 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Search, Copy, Check, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Search, ChevronLeft, ChevronRight } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { StatusBadge } from '@/components/status-badge'
 import {
@@ -44,7 +45,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { formatCurrencyFromUSD } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
 
@@ -54,6 +55,8 @@ import {
   getPaymentMethodName,
   formatTimestamp,
 } from '../../lib/billing'
+import { formatCommunityPoints } from '../../lib/format'
+import type { BillingCategory, TopupRecord } from '../../types'
 
 interface BillingHistoryDialogProps {
   open: boolean
@@ -64,6 +67,32 @@ export function BillingHistoryDialog({
   open,
   onOpenChange,
 }: BillingHistoryDialogProps) {
+  const { t } = useTranslation()
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t('Billing History')}
+      contentClassName='flex max-h-(--dialog-available-height) flex-col max-sm:w-screen max-sm:max-w-none max-sm:rounded-none max-sm:p-4 sm:max-w-4xl'
+      contentHeight='auto'
+      bodyClassName='space-y-3'
+    >
+      <Tabs defaultValue='gateway'>
+        <TabsList aria-label={t('Billing History')}>
+          <TabsTrigger value='gateway'>{t('Gateway top-ups')}</TabsTrigger>
+          <TabsTrigger value='community'>{t('Community rewards')}</TabsTrigger>
+        </TabsList>
+        {(['gateway', 'community'] as const).map((category) => (
+          <TabsContent key={category} value={category}>
+            <BillingHistoryPanel category={category} />
+          </TabsContent>
+        ))}
+      </Tabs>
+    </Dialog>
+  )
+}
+
+function BillingHistoryPanel({ category }: { category: BillingCategory }) {
   const { t } = useTranslation()
   const {
     records,
@@ -78,10 +107,9 @@ export function BillingHistoryDialog({
     handlePageSizeChange,
     handleSearch,
     handleCompleteOrder,
-  } = useBillingHistory()
+  } = useBillingHistory(category)
 
   const [confirmTradeNo, setConfirmTradeNo] = useState<string | null>(null)
-  const { copyToClipboard, copiedText } = useCopyToClipboard({ notify: false })
 
   const totalPages = Math.ceil(total / pageSize)
 
@@ -96,144 +124,128 @@ export function BillingHistoryDialog({
 
   return (
     <>
-      <Dialog
-        open={open}
-        onOpenChange={onOpenChange}
-        title={t('Billing History')}
-        description={t(
-          'View your topup transaction records and payment history'
-        )}
-        contentClassName='flex max-h-(--dialog-available-height) flex-col max-sm:w-screen max-sm:max-w-none max-sm:rounded-none max-sm:p-4 sm:max-w-4xl'
-        contentHeight='auto'
-        bodyClassName='space-y-3'
-      >
-        <div className='min-h-0 space-y-3'>
-          {/* Search and Filter Bar */}
-          <div className='flex items-center gap-2'>
-            <div className='relative flex-1'>
-              <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
-              <Input
-                placeholder={t('Search by order number...')}
-                value={keyword}
-                onChange={(e) => handleSearch(e.target.value)}
-                className='h-9 pl-10'
-              />
-            </div>
-            <Select
-              items={[
-                { value: '10', label: t('10 / page') },
-                { value: '20', label: t('20 / page') },
-                { value: '50', label: t('50 / page') },
-                { value: '100', label: t('100 / page') },
-              ]}
-              value={pageSize.toString()}
-              onValueChange={(value) =>
-                value !== null && handlePageSizeChange(Number.parseInt(value))
-              }
-            >
-              <SelectTrigger className='h-9 w-[92px] sm:w-32'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent alignItemWithTrigger={false}>
-                <SelectGroup>
-                  <SelectItem value='10'>{t('10 / page')}</SelectItem>
-                  <SelectItem value='20'>{t('20 / page')}</SelectItem>
-                  <SelectItem value='50'>{t('50 / page')}</SelectItem>
-                  <SelectItem value='100'>{t('100 / page')}</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
+      <div className='min-h-0 space-y-3'>
+        {/* Search and Filter Bar */}
+        <div className='flex items-center gap-2'>
+          <div className='relative flex-1'>
+            <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
+            <Input
+              placeholder={t('Search by order number...')}
+              value={keyword}
+              onChange={(e) => handleSearch(e.target.value)}
+              className='h-9 pl-10'
+            />
           </div>
+          <Select
+            items={[
+              { value: '10', label: t('10 / page') },
+              { value: '20', label: t('20 / page') },
+              { value: '50', label: t('50 / page') },
+              { value: '100', label: t('100 / page') },
+            ]}
+            value={pageSize.toString()}
+            onValueChange={(value) =>
+              value !== null && handlePageSizeChange(Number.parseInt(value))
+            }
+          >
+            <SelectTrigger className='h-9 w-[92px] sm:w-32'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false}>
+              <SelectGroup>
+                <SelectItem value='10'>{t('10 / page')}</SelectItem>
+                <SelectItem value='20'>{t('20 / page')}</SelectItem>
+                <SelectItem value='50'>{t('50 / page')}</SelectItem>
+                <SelectItem value='100'>{t('100 / page')}</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </div>
 
-          {/* Records List */}
-          <div className='max-h-[min(54vh,520px)] overflow-y-auto pr-1'>
-            {loading && (
-              <div className='space-y-3'>
-                {['first', 'second', 'third', 'fourth', 'fifth'].map(
-                  (placeholder) => (
-                    <div
-                      key={placeholder}
-                      className='rounded-lg border p-3 sm:p-4'
-                    >
-                      <div className='flex items-start justify-between'>
-                        <div className='flex-1 space-y-2'>
-                          <Skeleton className='h-4 w-48' />
-                          <Skeleton className='h-3 w-32' />
-                        </div>
-                        <Skeleton className='h-5 w-16' />
+        {/* Records List */}
+        <div className='max-h-[min(54vh,520px)] overflow-y-auto pr-1'>
+          {loading && (
+            <div className='space-y-3'>
+              {['first', 'second', 'third', 'fourth', 'fifth'].map(
+                (placeholder) => (
+                  <div
+                    key={placeholder}
+                    className='rounded-lg border p-3 sm:p-4'
+                  >
+                    <div className='flex items-start justify-between'>
+                      <div className='flex-1 space-y-2'>
+                        <Skeleton className='h-4 w-48' />
+                        <Skeleton className='h-3 w-32' />
                       </div>
-                      <div className='mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4'>
-                        <Skeleton className='h-3 w-full' />
-                        <Skeleton className='h-3 w-full' />
-                        <Skeleton className='h-3 w-full' />
-                      </div>
+                      <Skeleton className='h-5 w-16' />
                     </div>
-                  )
-                )}
-              </div>
-            )}
-            {!loading && records.length === 0 && (
-              <div className='text-muted-foreground flex min-h-40 flex-col items-center justify-center py-10 text-center'>
-                <p className='text-sm font-medium'>
-                  {t('No billing records found')}
-                </p>
-                <p className='mt-1 text-xs'>
-                  {keyword
-                    ? t('Try adjusting your search')
-                    : t('Your transaction history will appear here')}
-                </p>
-              </div>
-            )}
-            {!loading && records.length > 0 && (
-              <div className='space-y-3'>
-                {records.map((record) => {
-                  const statusConfig = getStatusConfig(record.status)
-                  return (
-                    <div
-                      key={record.id}
-                      className='rounded-lg border p-3 sm:p-4'
-                    >
-                      {/* Header Row */}
-                      <div className='flex items-start justify-between gap-2'>
-                        <div className='flex-1 space-y-1'>
-                          <div className='flex min-w-0 items-center gap-2'>
-                            <code className='text-foreground truncate font-mono text-sm'>
-                              {record.trade_no}
-                            </code>
-                            <Button
-                              variant='ghost'
+                    <div className='mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4'>
+                      <Skeleton className='h-3 w-full' />
+                      <Skeleton className='h-3 w-full' />
+                      <Skeleton className='h-3 w-full' />
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+          )}
+          {!loading && records.length === 0 && (
+            <div className='text-muted-foreground flex min-h-40 flex-col items-center justify-center py-10 text-center'>
+              <p className='text-sm font-medium'>
+                {t('No billing records found')}
+              </p>
+              <p className='mt-1 text-xs'>
+                {keyword
+                  ? t('Try adjusting your search')
+                  : t('Your transaction history will appear here')}
+              </p>
+            </div>
+          )}
+          {!loading && records.length > 0 && (
+            <div className='space-y-3'>
+              {records.map((record) => {
+                const statusConfig = getStatusConfig(record.status)
+                return (
+                  <div key={record.id} className='rounded-lg border p-3 sm:p-4'>
+                    {/* Header Row */}
+                    <div className='flex items-start justify-between gap-2'>
+                      <div className='min-w-0 flex-1 space-y-1'>
+                        <div className='flex min-w-0 items-center gap-2'>
+                          <code className='text-foreground truncate font-mono text-sm'>
+                            {record.trade_no}
+                          </code>
+                          <CopyButton
+                            value={record.trade_no}
+                            className='h-5 w-5 p-0'
+                            iconClassName='h-3 w-3'
+                          />
+                          {isAdmin && record.user_id != null && (
+                            <StatusBadge
+                              label={`${t('User ID')}: ${record.user_id}`}
+                              variant='neutral'
+                              className='shrink-0'
                               size='sm'
-                              className='h-5 w-5 p-0'
-                              onClick={() => copyToClipboard(record.trade_no)}
-                            >
-                              {copiedText === record.trade_no ? (
-                                <Check className='h-3 w-3' />
-                              ) : (
-                                <Copy className='h-3 w-3' />
-                              )}
-                            </Button>
-                            {isAdmin && record.user_id != null && (
-                              <StatusBadge
-                                label={`${t('User ID')}: ${record.user_id}`}
-                                variant='neutral'
-                                size='sm'
-                                copyText={String(record.user_id)}
-                              />
-                            )}
-                          </div>
-                          <div className='text-muted-foreground text-xs'>
-                            {formatTimestamp(record.create_time)}
-                          </div>
+                              copyText={String(record.user_id)}
+                            />
+                          )}
                         </div>
-                        <StatusBadge
-                          label={t(statusConfig.label)}
-                          variant={statusConfig.variant}
-                          showDot
-                          copyable={false}
-                        />
+                        <div className='text-muted-foreground text-xs'>
+                          {formatTimestamp(record.create_time)}
+                        </div>
                       </div>
+                      <StatusBadge
+                        label={t(statusConfig.label)}
+                        className='shrink-0'
+                        variant={statusConfig.variant}
+                        showDot
+                        copyable={false}
+                      />
+                    </div>
 
-                      {/* Details Grid */}
+                    {/* Details Grid */}
+                    {category === 'community' ? (
+                      <RewardDetails record={record} />
+                    ) : (
                       <div className='mt-3 grid grid-cols-2 gap-3 sm:mt-4 sm:grid-cols-3 sm:gap-4'>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
@@ -248,16 +260,11 @@ export function BillingHistoryDialog({
                             {t('Amount')}
                           </Label>
                           <div className='text-sm font-semibold'>
-                            {formatCurrencyFromUSD(
-                              record.payment_provider === 'community_lottery'
-                                ? record.amount / 100
-                                : record.amount,
-                              {
-                                digitsLarge: 2,
-                                digitsSmall: 2,
-                                abbreviate: false,
-                              }
-                            )}
+                            {formatCurrencyFromUSD(record.amount, {
+                              digitsLarge: 2,
+                              digitsSmall: 2,
+                              abbreviate: false,
+                            })}
                           </div>
                         </div>
                         <div className='space-y-1'>
@@ -269,9 +276,12 @@ export function BillingHistoryDialog({
                           </div>
                         </div>
                       </div>
+                    )}
 
-                      {/* Admin Actions */}
-                      {isAdmin && record.status === 'pending' && (
+                    {/* Admin Actions */}
+                    {category === 'gateway' &&
+                      isAdmin &&
+                      record.status === 'pending' && (
                         <div className='mt-4 flex justify-end'>
                           <Button
                             size='sm'
@@ -283,49 +293,50 @@ export function BillingHistoryDialog({
                           </Button>
                         </div>
                       )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Pagination */}
-          {!loading && records.length > 0 && (
-            <div className='flex flex-col items-center gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between'>
-              <div className='text-muted-foreground text-xs sm:text-sm'>
-                {t('Showing')} {(page - 1) * pageSize + 1}-
-                {Math.min(page * pageSize, total)} {t('of')} {total}
-              </div>
-              <div className='flex items-center gap-2'>
-                <Button
-                  variant='outline'
-                  size='sm'
-                  onClick={() => handlePageChange(page - 1)}
-                  disabled={page <= 1}
-                  className='h-8 w-8 p-0'
-                >
-                  <ChevronLeft className='h-4 w-4' />
-                </Button>
-                <div className='text-muted-foreground flex items-center gap-1 text-sm'>
-                  <span className='font-medium'>{page}</span>
-                  <span>/</span>
-                  <span>{totalPages}</span>
-                </div>
-                <Button
-                  variant='outline'
-                  size='sm'
-                  onClick={() => handlePageChange(page + 1)}
-                  disabled={page >= totalPages}
-                  className='h-8 w-8 p-0'
-                >
-                  <ChevronRight className='h-4 w-4' />
-                </Button>
-              </div>
+                  </div>
+                )
+              })}
             </div>
           )}
         </div>
-      </Dialog>
+
+        {/* Pagination */}
+        {!loading && records.length > 0 && (
+          <div className='flex flex-col items-center gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between'>
+            <div className='text-muted-foreground text-xs sm:text-sm'>
+              {t('Showing')} {(page - 1) * pageSize + 1}-
+              {Math.min(page * pageSize, total)} {t('of')} {total}
+            </div>
+            <div className='flex items-center gap-2'>
+              <Button
+                variant='outline'
+                size='sm'
+                aria-label={t('Previous page')}
+                onClick={() => handlePageChange(page - 1)}
+                disabled={page <= 1}
+                className='h-8 w-8 p-0'
+              >
+                <ChevronLeft className='h-4 w-4' />
+              </Button>
+              <div className='text-muted-foreground flex items-center gap-1 text-sm'>
+                <span className='font-medium'>{page}</span>
+                <span>/</span>
+                <span>{totalPages}</span>
+              </div>
+              <Button
+                variant='outline'
+                size='sm'
+                aria-label={t('Next page')}
+                onClick={() => handlePageChange(page + 1)}
+                disabled={page >= totalPages}
+                className='h-8 w-8 p-0'
+              >
+                <ChevronRight className='h-4 w-4' />
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Confirm Complete Order Dialog */}
       <AlertDialog
@@ -355,5 +366,50 @@ export function BillingHistoryDialog({
         </AlertDialogContent>
       </AlertDialog>
     </>
+  )
+}
+
+function RewardDetails({ record }: { record: TopupRecord }) {
+  const { t, i18n } = useTranslation()
+  return (
+    <dl className='mt-3 grid grid-cols-2 gap-3 sm:mt-4 sm:grid-cols-3 sm:gap-4'>
+      {record.reward_points && (
+        <div className='space-y-1'>
+          <dt className='text-muted-foreground text-xs'>
+            {t('Credited points')}
+          </dt>
+          <dd className='text-sm font-semibold'>
+            {formatCommunityPoints(
+              record.reward_points,
+              i18n.resolvedLanguage || i18n.language
+            )}
+          </dd>
+        </div>
+      )}
+      {record.amount > 0 && (
+        <div className='space-y-1'>
+          <dt className='text-muted-foreground text-xs'>
+            {t('Reward amount')}
+          </dt>
+          <dd className='text-sm font-semibold'>
+            {(record.amount / 100).toFixed(2)} USD
+          </dd>
+        </div>
+      )}
+      {typeof record.reward_expires_at === 'number' &&
+        record.reward_expires_at > 0 && (
+          <div className='space-y-1'>
+            <dt className='text-muted-foreground text-xs'>{t('Expires at')}</dt>
+            <dd className='text-sm font-medium'>
+              {formatTimestamp(record.reward_expires_at)}
+            </dd>
+          </div>
+        )}
+      {!record.reward_points && record.amount === 0 && (
+        <div className='text-muted-foreground text-xs'>
+          {t('Reward details unavailable')}
+        </div>
+      )}
+    </dl>
   )
 }

@@ -245,7 +245,7 @@ func InitLogDB() (err error) {
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
 		if common.IsMasterNode {
-			return MigrateAuditLogs()
+			return MigrateLogMetadata()
 		}
 		return
 	}
@@ -421,8 +421,16 @@ func migrateDB() error {
 	return nil
 }
 
-func migrateLOGDB() error {
+// MigrateLogMetadata prepares shared and dedicated log stores for log queries.
+func MigrateLogMetadata() error {
 	if err := MigrateAuditLogs(); err != nil {
+		return err
+	}
+	return migratePostgresRewardClassifier()
+}
+
+func migrateLOGDB() error {
+	if err := MigrateLogMetadata(); err != nil {
 		return err
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
