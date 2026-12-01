@@ -47,6 +47,9 @@ func TestUserUsageLogsDatabaseMatrix(t *testing.T) {
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
 			if tc.kind == "clickhouse" {
+				previousMaster := common.IsMasterNode
+				common.IsMasterNode = true
+				t.Cleanup(func() { common.IsMasterNode = previousMaster })
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
 			} else {
@@ -71,7 +74,12 @@ func TestUserUsageLogsDatabaseMatrix(t *testing.T) {
 				{UserId: 1, CreatedAt: now - 11, Type: model.LogTypeConsume, ModelName: name, Quota: 999999},
 				{UserId: 1, CreatedAt: now + 1, Type: model.LogTypeConsume, ModelName: name, Quota: 999999},
 				{UserId: 1, CreatedAt: now - 1, Type: model.LogTypeTopup, Quota: 999999},
-				{UserId: 1, CreatedAt: now - 1, Type: model.LogTypeError, Quota: 999999},
+				{UserId: 1, CreatedAt: now - 1, Type: model.LogTypeError, ModelName: name, Quota: 999999, PromptTokens: 999,
+					RequestId: "failed", TokenName: "设计团队", UpstreamRequestId: "private-provider-id", Content: "private-provider-details",
+					Other: `{"status_code":502,"error_code":"private-provider-code","public_extra":"private-provider-data","root_info":{"secret":"private-provider-key"}}`},
+				{UserId: 1, CreatedAt: now, Type: model.LogTypeError, ModelName: "error-only", RequestId: "blocked", Other: `{"status_code":403,"error_code":"sensitive_words_detected"}`},
+				{UserId: 1, CreatedAt: now, Type: model.LogTypeError, ModelName: "error-only", RequestId: "legacy", Other: "private-provider-legacy"},
+				{UserId: 2, CreatedAt: now, Type: model.LogTypeError, ModelName: "another-user"},
 			}
 			for i := range logs {
 				require.NoError(t, model.LOG_DB.Create(&logs[i]).Error)
@@ -96,6 +104,49 @@ func TestUserUsageLogsDatabaseMatrix(t *testing.T) {
 			assert.Len(t, read("&model_name=")["items"], 1)
 			assert.Empty(t, read("&model_name=nonexistent")["items"])
 			assert.Empty(t, read("&p=99")["items"])
+			withErrors := func(extra string) map[string]any {
+				result := callLogHandler(t, func(c *gin.Context) {
+					c.Request.Header.Set("X-Usage-Include-Errors", "true")
+					GetUserUsageLogs(c)
+				}, 1, common.RoleCommonUser, query+extra)[0]
+				require.Equal(t, true, result["success"], result)
+				return result["data"].(map[string]any)
+			}
+			optedIn := withErrors("")
+			errorModels := optedIn["models"].([]any)
+			require.Len(t, errorModels, 4)
+			summary := errorModels[0].(map[string]any)
+			assert.EqualValues(t, 1, summary["error_records"])
+			delete(summary, "error_records")
+			assert.Equal(t, models[0], summary)
+			var seen []string
+			for _, entry := range optedIn["items"].([]any) {
+				item := entry.(map[string]any)
+				if item["type"] != float64(model.LogTypeError) {
+					continue
+				}
+				id := item["request_id"].(string)
+				seen = append(seen, id)
+				assert.Empty(t, item["content"])
+				assert.Empty(t, item["other"])
+				assert.NotContains(t, item, "upstream_request_id")
+				assert.Zero(t, item["quota"])
+				assert.Zero(t, item["prompt_tokens"])
+				switch id {
+				case "failed":
+					assert.Equal(t, "设计团队", item["token_name"])
+					assert.EqualValues(t, 502, item["error_status"])
+					assert.NotContains(t, item, "error_code")
+				case "blocked":
+					assert.EqualValues(t, 403, item["error_status"])
+					assert.Equal(t, "prompt_blocked", item["error_code"])
+				case "legacy":
+					assert.NotContains(t, item, "error_status")
+					assert.NotContains(t, item, "error_code")
+				}
+			}
+			assert.ElementsMatch(t, []string{"failed", "blocked", "legacy"}, seen)
+			require.Len(t, withErrors("&model_name=error-only&page_size=1&p=2")["items"], 1)
 			for _, invalid := range []string{"&p=0", "&p=1000001", "&page_size=-1", "&page_size=101", "&user_id=2", "&model_name=a&model_name=b", "&model_name=%00"} {
 				result := callLogHandler(t, GetUserUsageLogs, 1, common.RoleCommonUser, query+invalid)[0]
 				assert.Equal(t, false, result["success"], invalid)

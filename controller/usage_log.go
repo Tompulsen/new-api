@@ -45,7 +45,8 @@ func GetUserUsageLogs(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
-	result, err := model.GetUserUsageLogs(ctx, c.GetInt("id"), start, end, selected, (page-1)*size, size)
+	includeErrors := c.GetHeader("X-Usage-Include-Errors") == "true"
+	result, err := model.GetUserUsageLogs(ctx, c.GetInt("id"), start, end, selected, (page-1)*size, size, includeErrors)
 	if err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
 		common.ApiErrorT(c, "Failed to query statistics")
