@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
 
@@ -48,6 +47,7 @@ func ExchangeStudioGrant(code, origin, verifier string, expectedUser int, sessio
 	digest := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(digest[:])
 	var user User
+	var replaced []UserSession
 	deadline := userSessionCacheDeadline()
 	_, err := ConsumeAuthFlowWithAction(code, AuthFlowMatch{Purpose: studioCodePurpose}, func(tx *gorm.DB, flow *AuthFlow) error {
 		grant, err := validateCommunityGrant(tx, flow, origin)
@@ -58,23 +58,10 @@ func ExchangeStudioGrant(code, origin, verifier string, expectedUser int, sessio
 		if json.Unmarshal([]byte(flow.Payload), &studio) != nil || studio.ExpectedUser != expectedUser || grant.UserID != expectedUser || subtle.ConstantTimeCompare([]byte(grant.Challenge), []byte(challenge)) != 1 {
 			return ErrAuthFlowInvalid
 		}
-		var active, issued int64
-		now := time.Now().Unix()
-		if err := tx.Model(&UserSession{}).Where("user_id = ? AND status = ? AND expires_at > ?", expectedUser, UserSessionStatusActive, now).Count(&active).Error; err != nil {
-			return err
-		}
-		if active >= int64(common.UserSessionActiveLimit) {
-			return ErrUserSessionLimit
-		}
-		if err := tx.Model(&UserSession{}).Where("user_id = ? AND created_at > ?", expectedUser, now-common.UserSessionIssuanceWindowSeconds).Count(&issued).Error; err != nil {
-			return err
-		}
-		if issued >= int64(common.UserSessionIssuanceLimit) {
-			return ErrUserSessionIssuanceLimit
-		}
 		session.UserID = grant.UserID
 		session.UserAuthVersion = grant.UserAuthVersion
-		if err := createUserSessionWithTx(tx, session); err != nil {
+		replaced, err = createUserSessionWithLimits(tx, session, grant.SessionID)
+		if err != nil {
 			return err
 		}
 		return tx.First(&user, expectedUser).Error
@@ -82,7 +69,7 @@ func ExchangeStudioGrant(code, origin, verifier string, expectedUser int, sessio
 	if err != nil {
 		return nil, err
 	}
-	if err := publishCreatedUserSession(session, deadline); err != nil {
+	if err := publishUserSessionReplacement(session, replaced, deadline); err != nil {
 		_, _ = RevokeUserSession(session.UserID, session.SID, "studio_session_failed")
 		return nil, err
 	}

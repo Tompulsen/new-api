@@ -95,7 +95,7 @@ func cachedLoginSessionKey(t *testing.T, server *miniredis.Miniredis) string {
 	return ""
 }
 
-func TestCreateLoginSessionEnforcesActiveLimitAcrossAuthVersions(t *testing.T) {
+func TestCreateLoginSessionReplacesOldestAcrossAuthVersions(t *testing.T) {
 	useTestSessionSecret(t)
 	user := setupAuthSessionTestDB(t)
 	common.UserSessionActiveLimit = 50
@@ -126,10 +126,38 @@ func TestCreateLoginSessionEnforcesActiveLimitAcrossAuthVersions(t *testing.T) {
 	require.NoError(t, err, "49 active sessions must allow creation of the 50th")
 
 	_, err = CreateLoginSession(user.Id, "password", "127.0.0.1", "test-agent")
-	assert.ErrorIs(t, err, model.ErrUserSessionLimit)
+	require.NoError(t, err, "the 51st login replaces the least recently active session")
 	var count int64
 	require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&count).Error)
-	assert.Equal(t, int64(50), count)
+	assert.Equal(t, int64(51), count, "revoked rows remain in issuance history")
+	active, err := model.CountActiveUserSessions(user.Id, now)
+	require.NoError(t, err)
+	assert.EqualValues(t, 50, active)
+	oldest, err := model.GetUserSessionBySID("active-limit-48")
+	require.NoError(t, err)
+	assert.Equal(t, model.UserSessionStatusRevoked, oldest.Status)
+	assert.Equal(t, "session_limit_replaced", oldest.RevokedReason)
+}
+
+func TestLoginSessionReplacementInvalidatesAccessAndRefresh(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	useIndependentAuthSessionRedis(t)
+	common.UserSessionActiveLimit = 1
+	first, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "old-device")
+	require.NoError(t, err)
+	second, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "new-device")
+	require.NoError(t, err)
+	identity, err := ParseAccessToken(first.AccessToken)
+	require.NoError(t, err)
+	_, _, err = ValidateLoginSession(identity)
+	assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+	_, _, err = RefreshLoginSession(first.RefreshToken, first.Session.SID, "", "old-device")
+	require.Error(t, err)
+	current, err := ParseAccessToken(second.AccessToken)
+	require.NoError(t, err)
+	_, _, err = ValidateLoginSession(current)
+	require.NoError(t, err)
 }
 
 func TestCreateLoginSessionEnforcesIssuanceLimitAcrossAllStatuses(t *testing.T) {

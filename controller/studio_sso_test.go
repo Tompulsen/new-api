@@ -83,6 +83,25 @@ func TestStudioSSOLimitsAndRevocationRollback(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestStudioSSOReplacesOldSessionAndPreservesSource(t *testing.T) {
+	user, identity := setupCommunitySSOTest(t)
+	previous := common.UserSessionActiveLimit
+	common.UserSessionActiveLimit = 2
+	t.Cleanup(func() { common.UserSessionActiveLimit = previous })
+	other, err := service.CreateLoginSession(user.Id, "password", "", "other-device")
+	require.NoError(t, err)
+	code, err := model.CreateStudioGrant(model.AuthSessionIdentity(identity), studioTestOrigin, communityTestRequest()["code_challenge"], user.Id)
+	require.NoError(t, err)
+	bundle, _, err := service.ExchangeStudioLogin(code, studioTestOrigin, communityTestVerifier, user.Id, "", "studio")
+	require.NoError(t, err)
+	require.NotEqual(t, identity.SessionID, bundle.Session.SID)
+	require.NoError(t, model.ValidateAuthSessionWithTx(model.DB, model.AuthSessionIdentity(identity)))
+	replaced, err := model.GetUserSessionBySID(other.Session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, model.UserSessionStatusRevoked, replaced.Status)
+	assert.Equal(t, "session_limit_replaced", replaced.RevokedReason)
+}
+
 func TestStudioSSOConcurrentExchangeCreatesOneSession(t *testing.T) {
 	user, identity := setupCommunitySSOTest(t)
 	code, err := model.CreateStudioGrant(model.AuthSessionIdentity(identity), studioTestOrigin, communityTestRequest()["code_challenge"], user.Id)

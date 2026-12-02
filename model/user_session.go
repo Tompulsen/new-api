@@ -140,6 +140,103 @@ func CreateUserSession(session *UserSession) error {
 	return publishCreatedUserSession(session, cacheDeadline)
 }
 
+// CreateLoginUserSession serializes issuance with security changes and other
+// logins. The caller must have completed the required authentication first.
+func CreateLoginUserSession(session *UserSession) error {
+	deadline := userSessionCacheDeadline()
+	var replaced []UserSession
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		replaced, err = createUserSessionWithLimits(tx, session, "")
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return publishUserSessionReplacement(session, replaced, deadline)
+}
+
+// protectedSID keeps an SSO authorization's source session alive.
+func createUserSessionWithLimits(tx *gorm.DB, session *UserSession, protectedSID string) ([]UserSession, error) {
+	if session == nil || session.UserID <= 0 || common.UserSessionActiveLimit <= 0 || common.UserSessionIssuanceLimit <= 0 {
+		return nil, ErrUserSessionInvalid
+	}
+	if tx.Dialector.Name() == "sqlite" {
+		// Acquire the write lock before reading a deferred transaction's snapshot.
+		if err := tx.Model(&User{}).Where("id = ?", session.UserID).UpdateColumn("auth_version", gorm.Expr("auth_version")).Error; err != nil {
+			return nil, err
+		}
+	}
+	var user User
+	if err := lockForUpdate(tx).Select("id", "status", "auth_version").First(&user, session.UserID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrUserSessionInactive
+		}
+		return nil, err
+	}
+	if user.Status != common.UserStatusEnabled || user.AuthVersion <= 0 || user.AuthVersion != session.UserAuthVersion {
+		return nil, ErrUserSessionInactive
+	}
+	now := time.Now().Unix()
+	// Locking reads see current rows even when a consumed flow established an
+	// earlier MySQL REPEATABLE READ snapshot. PostgreSQL cannot lock COUNT(*).
+	var issued []UserSession
+	if err := lockForUpdate(tx).Select("sid").Where("user_id = ? AND created_at > ?", session.UserID, now-common.UserSessionIssuanceWindowSeconds).
+		Order("sid").Limit(common.UserSessionIssuanceLimit).Find(&issued).Error; err != nil {
+		return nil, err
+	}
+	if len(issued) >= common.UserSessionIssuanceLimit {
+		return nil, ErrUserSessionIssuanceLimit
+	}
+	var active []UserSession
+	if err := lockForUpdate(tx).Where("user_id = ? AND status = ? AND expires_at > ?", session.UserID, UserSessionStatusActive, now).
+		Order("last_active_at ASC, created_at ASC, sid ASC").Find(&active).Error; err != nil {
+		return nil, err
+	}
+	needed := len(active) - common.UserSessionActiveLimit + 1
+	var replaced []UserSession
+	for _, candidate := range active {
+		if len(replaced) >= needed {
+			break
+		}
+		if candidate.SID != protectedSID {
+			replaced = append(replaced, candidate)
+		}
+	}
+	if len(replaced) < needed {
+		return nil, ErrUserSessionLimit
+	}
+	// A failed insert must not invalidate existing sessions in the cache.
+	if err := createUserSessionWithTx(tx, session); err != nil {
+		return nil, err
+	}
+	for i := range replaced {
+		candidate := &replaced[i]
+		if err := writeUserSessionDenyFence(candidate, UserSessionStatusRevoking, now, "session_limit_replaced"); err != nil {
+			return nil, err
+		}
+		result := tx.Model(&UserSession{}).Where("sid = ? AND status = ?", candidate.SID, UserSessionStatusActive).
+			Updates(map[string]any{"status": UserSessionStatusRevoked, "revoked_at": now, "revoked_reason": "session_limit_replaced"})
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil, ErrUserSessionInactive
+		}
+		candidate.Status, candidate.RevokedAt, candidate.RevokedReason = UserSessionStatusRevoked, now, "session_limit_replaced"
+	}
+	return replaced, nil
+}
+
+func publishUserSessionReplacement(session *UserSession, replaced []UserSession, deadline time.Time) error {
+	for i := range replaced {
+		if err := writeUserSessionCache(replaced[i].cacheEntry(), time.Time{}); err != nil {
+			common.SysLog(common.LogText("failed to finalize user session revoke tombstone: %s", err.Error()))
+		}
+	}
+	return publishCreatedUserSession(session, deadline)
+}
+
 func createUserSessionWithTx(tx *gorm.DB, session *UserSession) error {
 	now := time.Now().Unix()
 	if session == nil || session.SID == "" || session.UserID <= 0 || session.UserAuthVersion <= 0 || session.RefreshHash == "" || session.ExpiresAt <= now {

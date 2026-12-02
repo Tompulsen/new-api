@@ -62,6 +62,16 @@ jobs:
           done
           go test ./controller -run '^TestQXChat|^TestCommunityReferral|^TestOAuthRegistrationPersistsInviter|^TestUnifiedWallet|^TestCommunityLottery' -count=1
           go test ./controller -run '^TestUserUsageLogs' -count=1 -v
+      - name: Verify session replacement on SQLite, MySQL and PostgreSQL
+        env:
+          TEST_MYSQL_DSN: root@tcp(127.0.0.1:3306)/referral_test?parseTime=true&charset=utf8mb4
+          TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres dbname=referral_test sslmode=disable
+        run: |
+          for dialect in sqlite mysql postgres; do
+            TEST_TASK_DB_DIALECT="$dialect" go test ./model -run '^TestUserSessionIssuanceDatabaseMatrix$' -count=1 -v
+          done
+          go test ./service -run '^TestCreateLoginSession|^TestLoginSession|^TestPasswordResetDoesNotClearSessionIssuanceHistory' -count=1
+          go test ./controller -run '^TestStudioSSO|^TestSessionIssuanceLimit' -count=1
   publish:
     needs: verify-referrals
     if: github.ref == 'refs/heads/main'
