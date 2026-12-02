@@ -249,8 +249,9 @@ func takeWalletQuota(tx *gorm.DB, account *UnifiedWalletAccount, operation, mode
 		var lots []UnifiedWalletLot
 		query := tx.Where("user_id = ? AND kind = ? AND remaining_quota > 0", account.UserID, kind)
 		if kind == WalletCharity {
-			// Lottery and other welfare precede legacy QX imports, then earliest expiry wins.
+			// Expiring welfare comes first; preserve source priority within each group.
 			query = query.Where("expires_at = 0 OR expires_at > ?", time.Now().Unix()).
+				Order("CASE WHEN expires_at = 0 THEN 1 ELSE 0 END").
 				Order("CASE WHEN source = 'community_lottery' AND expires_at > 0 THEN 0 WHEN source = 'qxchat_legacy' THEN 2 ELSE 1 END")
 		}
 		if err := lockForUpdate(query).Order("CASE WHEN expires_at = 0 THEN 1 ELSE 0 END, expires_at, id").Find(&lots).Error; err != nil {

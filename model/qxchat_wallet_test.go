@@ -160,7 +160,7 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 	require.NoError(t, BeginWalletOperation(user.Id, WalletReference("shared-ordinary-api"), WalletAPI, 1, 0))
 	assert.Len(t, reservations, count, "ordinary API calls retain their original billing source")
 
-	t.Run("lottery precedes other welfare and permanent credit", func(t *testing.T) {
+	t.Run("expiring welfare precedes permanent welfare and credit", func(t *testing.T) {
 		unifiedWalletPayment(t, user.Id, 25000, 5)
 		permanentBefore := getUserQuotaFromDB(t, user.Id)
 		sharedCallsBefore := len(reservations)
@@ -194,9 +194,16 @@ func TestQXChatSharedWalletReservations(t *testing.T) {
 		require.NoError(t, DB.First(&ordinary, ordinary.ID).Error)
 		assert.Zero(t, ordinary.RemainingQuota)
 		require.NoError(t, DB.First(&unlimited, unlimited.ID).Error)
-		assert.Equal(t, int64(5000), unlimited.RemainingQuota)
+		assert.Equal(t, unlimited.InitialQuota, unlimited.RemainingQuota, "permanent welfare waits for all expiring welfare")
 		require.NoError(t, DB.First(&imported, imported.ID).Error)
-		assert.Equal(t, imported.InitialQuota, imported.RemainingQuota, "all welfare precedes earlier-expiring QX imports")
+		assert.Equal(t, int64(5000), imported.RemainingQuota, "expiring QX imports precede permanent ordinary welfare")
+		assert.Len(t, reservations, sharedCallsBefore)
+		require.NoError(t, ChangeWalletOperation(user.Id, operationID, 75000, "reserved", true))
+		require.NoError(t, DB.First(&imported, imported.ID).Error)
+		assert.Zero(t, imported.RemainingQuota)
+		require.NoError(t, DB.First(&unlimited, unlimited.ID).Error)
+		assert.Equal(t, int64(5000), unlimited.RemainingQuota, "exhausted expiring welfare falls back to permanent welfare")
+		assert.Equal(t, permanentBefore, getUserQuotaFromDB(t, user.Id))
 		assert.Len(t, reservations, sharedCallsBefore)
 		require.NoError(t, ChangeWalletOperation(user.Id, operationID, 30000, "reserved", false))
 		exhausted, err := ReserveWalletRealtimeUsage(user.Id, operationID, 190000, 190000)
