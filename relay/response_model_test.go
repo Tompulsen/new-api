@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -262,4 +264,134 @@ func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
 	})
 	require.Nil(t, apiErr)
 	assert.Nil(t, info.ResponseModel)
+}
+
+func TestChatCompletionOutputPreservesUsablePayloadsAndRejectsEmptyUsage(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, tc := range []struct {
+		name, choices   string
+		usable, blocked bool
+	}{
+		{name: "missing choices", choices: `null`},
+		{name: "empty choices", choices: `[]`},
+		{name: "missing message", choices: `[{}]`},
+		{name: "empty text", choices: `[{"message":{"content":""}}]`},
+		{name: "whitespace text", choices: `[{"message":{"content":" \n\t"}}]`},
+		{name: "null text", choices: `[{"message":{"content":null}}]`},
+		{name: "empty content blocks", choices: `[{"message":{"content":[{"type":"text","text":" "}]}}]`},
+		{name: "reasoning only", choices: `[{"message":{"content":"","reasoning_content":"hidden thought","reasoning":"hidden thought"}}]`},
+		{name: "reasoning block only", choices: `[{"message":{"content":[{"type":"reasoning","text":"hidden thought"}]}}]`},
+		{name: "thought text block only", choices: `[{"message":{"content":[{"type":"text","text":"hidden thought","thought":true}]}}]`},
+		{name: "invalid text block type", choices: `[{"message":{"content":[{"type":false,"text":"invalid"},{"type":null,"text":"invalid"}]}}]`},
+		{name: "empty refusal and metadata", choices: `[{"message":{"refusal":" ","annotations":[{}],"audio":{},"images":[{}]},"finish_reason":"stop"}]`},
+		{name: "audio metadata only", choices: `[{"message":{"content":null,"audio":{"id":"audio_1","expires_at":1796600000}}}]`},
+		{name: "content filter without answer", blocked: true, choices: `[{"message":{"content":null},"finish_reason":"content_filter"}]`},
+		{name: "incomplete tools", choices: `[{"message":{"tool_calls":[{"id":"call_1","function":{"arguments":"{}"}}],"function_call":{"arguments":"{}"}}}]`},
+		{name: "tool without id or type", choices: `[{"message":{"tool_calls":[{"type":"function","function":{"name":"weather","arguments":"{}"}},{"id":"call_1","function":{"name":"weather","arguments":"{}"}}]}}]`},
+		{name: "text", usable: true, choices: `[{"message":{"content":"answer"}}]`},
+		{name: "text blocks", usable: true, choices: `[{"message":{"content":[{"type":"text","text":"answer"}]}}]`},
+		{name: "text block without type", usable: true, choices: `[{"message":{"content":[{"text":"answer"}]}}]`},
+		{name: "text block with empty type", usable: true, choices: `[{"message":{"content":[{"type":"","text":"answer"}]}}]`},
+		{name: "output text blocks", usable: true, choices: `[{"message":{"content":[{"type":"output_text","text":"answer"}]}}]`},
+		{name: "refusal", usable: true, choices: `[{"message":{"content":null,"refusal":"I cannot help with that."}}]`},
+		{name: "refusal block", usable: true, choices: `[{"message":{"content":[{"type":"refusal","refusal":"I cannot help with that."}]}}]`},
+		{name: "function tool", usable: true, choices: `[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{}"}}]}}]`},
+		{name: "custom tool", usable: true, choices: `[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"custom","custom":{"name":"grammar","input":""}}]}}]`},
+		{name: "legacy function", usable: true, choices: `[{"message":{"content":null,"function_call":{"name":"weather","arguments":"{}"}}}]`},
+		{name: "audio response", usable: true, choices: `[{"message":{"content":null,"audio":{"id":"audio_1","data":"YXVkaW8=","transcript":"hello"}}}]`},
+		{name: "image content", usable: true, choices: `[{"message":{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aW1hZ2U="}}]}}]`},
+		{name: "provider images", usable: true, choices: `[{"message":{"content":null,"images":[{"type":"image_url","image_url":{"url":"https://example.invalid/result.png"}}]}}]`},
+		{name: "inline image", usable: true, choices: `[{"message":{"content":[{"type":"image","inline_data":{"mime_type":"image/png","data":"aW1hZ2U="}}]}}]`},
+		{name: "audio block", usable: true, choices: `[{"message":{"content":[{"type":"audio","data":"YXVkaW8="}]}}]`},
+		{name: "video block", usable: true, choices: `[{"message":{"content":[{"type":"video_url","video_url":{"url":"https://example.invalid/result.mp4"}}]}}]`},
+		{name: "file reference", usable: true, choices: `[{"message":{"content":[{"type":"file","file":{"file_id":"file_1"}}]}}]`},
+		{name: "later choice", usable: true, choices: `[{"message":{"content":""}},{"message":{"content":"answer"}}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"msg_fixture","model":"gemini-4-neon","choices":` + tc.choices + `,"usage":{"prompt_tokens":33113,"completion_tokens":1679,"total_tokens":34792,"completion_tokens_details":{"reasoning_tokens":1679}}}`
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				OriginModelName: "gemini-4-neon", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-neon"},
+			}
+			usage, apiErr := openai.OpenaiHandler(c, info, &http.Response{
+				StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)),
+			})
+			assert.Equal(t, tc.blocked, info.PerformanceBusinessRejection)
+			if tc.blocked {
+				assert.Equal(t, "openai_finish_reason=content_filter", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+			}
+			if tc.usable {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 33113, usage.PromptTokens)
+				assert.Equal(t, 1679, usage.CompletionTokens)
+				assert.Equal(t, body, recorder.Body.String(), "valid payload and usage must survive unchanged")
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}, service.DecideRelayRetry(c, apiErr, 3))
+			assert.Nil(t, usage, "empty output must not reach settlement")
+			assert.False(t, c.Writer.Written(), "do not commit an upstream success before rejecting empty output")
+			assert.Empty(t, recorder.Body.String(), "do not expose hidden reasoning as an answer")
+		})
+	}
+}
+
+type chatOutputBillingReservation struct {
+	held, settlements, refunds int
+}
+
+func (s *chatOutputBillingReservation) Settle(int) error { s.settlements++; return nil }
+func (s *chatOutputBillingReservation) Refund(*gin.Context) {
+	s.refunds++
+	s.held = 0
+}
+func (s *chatOutputBillingReservation) NeedsRefund() bool        { return s.held > 0 }
+func (s *chatOutputBillingReservation) GetPreConsumedQuota() int { return s.held }
+func (s *chatOutputBillingReservation) Reserve(quota int) error {
+	s.held = max(s.held, quota)
+	return nil
+}
+func (s *chatOutputBillingReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestChatCompletionOutputFailureRefundsWithoutSettlementOrReplay(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_fixture","choices":[{"message":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":33113,"completion_tokens":1679,"total_tokens":34792}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeSub2API)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture-key")
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gemini-4-neon")
+	reservation := &chatOutputBillingReservation{held: 65750}
+	info := &relaycommon.RelayInfo{
+		Request:         &dto.GeneralOpenAIRequest{Model: "gemini-4-neon", Messages: []dto.Message{{Role: "user", Content: "hello"}}},
+		OriginModelName: "gemini-4-neon", RelayFormat: types.RelayFormatOpenAI,
+		RelayMode: relayconstant.RelayModeChatCompletions, RequestURLPath: c.Request.URL.Path, Billing: reservation,
+	}
+	apiErr := TextHelper(c, info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+	assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 3).Action)
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Zero(t, reservation.settlements)
+	assert.False(t, c.Writer.Written())
+	assert.Same(t, apiErr, RefundFailedRequestBilling(c, info, apiErr))
+	assert.Equal(t, 1, reservation.refunds, "use the controller's existing failure-refund hook")
+	assert.Zero(t, reservation.held, "the original reservation must be released, not settled at nonzero usage")
 }

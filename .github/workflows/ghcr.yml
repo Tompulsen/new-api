@@ -62,6 +62,8 @@ jobs:
           done
           go test ./controller -run '^TestQXChat|^TestCommunityReferral|^TestOAuthRegistrationPersistsInviter|^TestUnifiedWallet|^TestCommunityLottery' -count=1
           go test ./controller -run '^TestUserUsageLogs' -count=1 -v
+      - name: Verify non-stream chat output and failure refunds
+        run: go test ./relay -run '^TestChatCompletionOutput|^TestResponseModelHandlers' -count=1 -v
       - name: Verify session replacement on SQLite, MySQL and PostgreSQL
         env:
           TEST_MYSQL_DSN: root@tcp(127.0.0.1:3306)/referral_test?parseTime=true&charset=utf8mb4

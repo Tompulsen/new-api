@@ -8,9 +8,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -250,6 +252,78 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 	}
 }
 
+// Inspect the original JSON: response-only fields such as refusal, audio and
+// provider images are not all represented in the shared request/response DTO.
+func hasUsableChatOutput(body []byte) bool {
+	for _, choice := range ojson.GetBytesNoCopy(body, "choices").Array() {
+		message := choice.Get("message")
+		if chatOutputHasPayload(message, "content", "refusal", "audio.data", "audio.transcript") {
+			return true
+		}
+		function := message.Get("function_call")
+		if chatOutputHasPayload(function, "name") && function.Get("arguments").Type == ojson.String {
+			return true
+		}
+		for _, call := range message.Get("tool_calls").Array() {
+			if !chatOutputHasPayload(call, "id") {
+				continue
+			}
+			if call.Get("type").Str == "function" && chatOutputHasPayload(call, "function.name") && call.Get("function.arguments").Type == ojson.String ||
+				call.Get("type").Str == "custom" && chatOutputHasPayload(call, "custom.name") && call.Get("custom.input").Type == ojson.String {
+				return true
+			}
+		}
+		for _, part := range message.Get("content").Array() {
+			partType := part.Get("type")
+			if part.Get("thought").Bool() || partType.Exists() && partType.Type != ojson.String {
+				continue
+			}
+			switch partType.Str {
+			case "", "text", "output_text":
+				if chatOutputHasPayload(part, "text") {
+					return true
+				}
+			case "refusal":
+				if chatOutputHasPayload(part, "refusal", "text") {
+					return true
+				}
+			case "image", "image_url", "output_image":
+				if chatOutputHasPayload(part, "image_url", "image_url.url", "url", "b64_json", "data", "inline_data.data", "inlineData.data") {
+					return true
+				}
+			case "audio", "input_audio", "output_audio":
+				if chatOutputHasPayload(part, "audio.data", "input_audio.data", "data", "url", "transcript") {
+					return true
+				}
+			case "video", "video_url":
+				if chatOutputHasPayload(part, "video_url", "video_url.url", "url") {
+					return true
+				}
+			case "file":
+				if chatOutputHasPayload(part, "file.file_id", "file.file_data", "file.url", "file_id", "file_data", "url") {
+					return true
+				}
+			}
+		}
+		for _, image := range message.Get("images").Array() {
+			if chatOutputHasPayload(image, "image_url", "image_url.url", "url", "b64_json") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func chatOutputHasPayload(item ojson.Result, fields ...string) bool {
+	for _, field := range fields {
+		value := item.Get(field)
+		if value.Type == ojson.String && strings.TrimSpace(value.Str) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
@@ -291,6 +365,13 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason=content_filter")
 			break
 		}
+	}
+	if info.RelayMode == relayconstant.RelayModeChatCompletions && !hasUsableChatOutput(responseBody) {
+		if !info.PerformanceBusinessRejection {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_empty_output")
+		}
+		return nil, types.NewOpenAIError(fmt.Errorf("%s", i18n.T(c, i18n.MsgRelayEmptyResponse)),
+			types.ErrorCodeEmptyResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 
 	for _, choice := range simpleResponse.Choices {
