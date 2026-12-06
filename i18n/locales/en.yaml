@@ -44,6 +44,7 @@ relay.request_rejected: "Request rejected by policy"
 relay.request_plugin_failed: "A request plugin failed"
 relay.response_rejected: "Response stopped by policy"
 relay.empty_response: "The upstream returned no usable response. This request will not be retried automatically."
+relay.upstream_service_disabled: "The upstream model service is temporarily unavailable. Please choose another model or try again later."
 
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"

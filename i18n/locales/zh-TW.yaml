@@ -45,6 +45,7 @@ relay.request_rejected: "請求被策略拒絕"
 relay.request_plugin_failed: "請求處理插件執行失敗"
 relay.response_rejected: "回覆被策略中止"
 relay.empty_response: "上游未傳回有效回答，本次請求不會自動重試。"
+relay.upstream_service_disabled: "上游模型服務暫不可用，請更換模型或稍後重試。"
 
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}的初始令牌"

@@ -125,7 +125,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	handleData := func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
@@ -144,7 +144,35 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				sr.Error(err)
 			}
 		}
+	}
+	var notice *sub2APIServiceNoticeStream
+	if checksSub2APIServiceNotice(info) {
+		notice = &sub2APIServiceNoticeStream{}
+	}
+	var lastResult *helper.StreamResult
+	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if notice != nil {
+			lastResult = sr
+			if notice.hold(data) {
+				return
+			}
+			for _, frame := range notice.frames {
+				handleData(frame, sr)
+			}
+			notice = nil
+		}
+		handleData(data, sr)
 	})
+	if notice != nil {
+		if notice.complete(info.StreamStatus) {
+			apiErr := sub2APIServiceNoticeError(c)
+			info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+			return nil, apiErr
+		}
+		for _, frame := range notice.frames {
+			handleData(frame, lastResult)
+		}
+	}
 
 	info.StreamStatus.RequireTerminal()
 
@@ -356,6 +384,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	}
+	if isSub2APIServiceNotice(info, responseBody) {
+		return nil, sub2APIServiceNoticeError(c)
 	}
 
 	info.ObserveResponseModel(simpleResponse.Model)

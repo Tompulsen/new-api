@@ -395,3 +395,208 @@ func TestChatCompletionOutputFailureRefundsWithoutSettlementOrReplay(t *testing.
 	assert.Equal(t, 1, reservation.refunds, "use the controller's existing failure-refund hook")
 	assert.Zero(t, reservation.held, "the original reservation must be released, not settled at nonzero usage")
 }
+
+const disabledSub2APIResponse = "\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n"
+
+func TestSub2APIServiceNoticeResponseClassification(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, tc := range []struct {
+		name    string
+		content string
+		other   gin.H
+		channel int
+		model   string
+		blocked bool
+	}{
+		{name: "known provider notice", content: disabledSub2APIResponse, blocked: true},
+		{name: "normalized whitespace", content: strings.Join(strings.Fields(disabledSub2APIResponse), " "), blocked: true},
+		{name: "ordinary answer", content: "The service is disabled when maintenance mode is enabled."},
+		{name: "quoted explanation", content: "This notification means:\n" + disabledSub2APIResponse},
+		{name: "notice followed by explanation", content: disabledSub2APIResponse + "Contact your administrator."},
+		{name: "another provider", content: disabledSub2APIResponse, channel: constant.ChannelTypeOpenAI},
+		{name: "another model", content: disabledSub2APIResponse, model: "gemini-4-neon"},
+		{name: "ordinary refusal", other: gin.H{"refusal": "I cannot help with that."}},
+		{name: "tool call", other: gin.H{"tool_calls": []any{gin.H{"id": "call_1", "type": "function", "function": gin.H{"name": "help", "arguments": "{}"}}}}},
+		{name: "notice in tool context", content: disabledSub2APIResponse, other: gin.H{"tool_calls": []any{gin.H{"id": "call_1", "type": "function", "function": gin.H{"name": "help", "arguments": "{}"}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.channel == 0 {
+				tc.channel = constant.ChannelTypeSub2API
+			}
+			if tc.model == "" {
+				tc.model = "gemini-4-carbon"
+			}
+			message := gin.H{"role": "assistant", "content": tc.content}
+			for key, value := range tc.other {
+				message[key] = value
+			}
+			body, err := common.Marshal(gin.H{"id": "msg_fixture", "model": tc.model, "choices": []any{gin.H{"message": message, "finish_reason": "stop"}}, "usage": gin.H{"prompt_tokens": 45673, "completion_tokens": 50, "total_tokens": 45723}})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions, OriginModelName: tc.model,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tc.channel, UpstreamModelName: tc.model}}
+			usage, apiErr := openai.OpenaiHandler(c, info, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body)))})
+			if tc.blocked {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCode("upstream_service_disabled"), apiErr.GetErrorCode())
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.Nil(t, usage)
+				assert.False(t, c.Writer.Written())
+				return
+			}
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 45673, usage.PromptTokens)
+			assert.Equal(t, 50, usage.CompletionTokens)
+			assert.Equal(t, string(body), recorder.Body.String())
+		})
+	}
+}
+
+func TestSub2APIServiceNoticeRefundsWithoutSettlementOrReplay(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "JSON", true: "SSE"}[stream], func(t *testing.T) {
+			var requests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, part := range strings.SplitAfter(disabledSub2APIResponse, " ") {
+						frame, err := common.Marshal(gin.H{"choices": []any{gin.H{"index": 0, "delta": gin.H{"role": "assistant", "content": part}}}})
+						require.NoError(t, err)
+						_, _ = io.WriteString(w, "data: "+string(frame)+"\n\n")
+					}
+					_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":45673,\"completion_tokens\":50,\"total_tokens\":45723}}\n\ndata: [DONE]\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				body, err := common.Marshal(gin.H{"id": "msg_fixture", "model": "gemini-4-carbon", "choices": []any{gin.H{"message": gin.H{"role": "assistant", "content": disabledSub2APIResponse}, "finish_reason": "stop"}}, "usage": gin.H{"prompt_tokens": 45673, "completion_tokens": 50, "total_tokens": 45723}})
+				require.NoError(t, err)
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(upstream.Close)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeSub2API)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture-key")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gemini-4-carbon")
+			reservation := &chatOutputBillingReservation{held: 106416}
+			info := &relaycommon.RelayInfo{
+				Request:         &dto.GeneralOpenAIRequest{Model: "gemini-4-carbon", Stream: &stream, Messages: []dto.Message{{Role: "user", Content: "hello"}}},
+				OriginModelName: "gemini-4-carbon", RelayFormat: types.RelayFormatOpenAI, IsStream: stream,
+				RelayMode: relayconstant.RelayModeChatCompletions, RequestURLPath: c.Request.URL.Path, Billing: reservation,
+			}
+			apiErr := TextHelper(c, info)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, types.ErrorCode("upstream_service_disabled"), apiErr.GetErrorCode())
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 3).Action)
+			assert.Equal(t, int32(1), requests.Load())
+			assert.Zero(t, reservation.settlements)
+			assert.NotContains(t, recorder.Body.String(), "Terms of Service")
+			assert.NotContains(t, recorder.Body.String(), "[DONE]", "the handler must not announce success before the controller returns its error")
+			assert.NotContains(t, apiErr.Error(), "appeal", "provider account notices must not be attributed to the user")
+			assert.Same(t, apiErr, RefundFailedRequestBilling(c, info, apiErr))
+			assert.Equal(t, 1, reservation.refunds)
+			assert.Zero(t, reservation.held)
+		})
+	}
+}
+
+func TestSub2APIServiceNoticeStreamPreservesOtherOutput(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	characters := strings.Split(disabledSub2APIResponse, "")
+	for _, tc := range []struct {
+		name       string
+		parts      []string
+		extraDelta gin.H
+		padding    string
+		finish     bool
+		done       bool
+		blocked    bool
+	}{
+		{name: "notice split at every character", parts: characters, finish: true, done: true, blocked: true},
+		{name: "notice with stop and EOF", parts: []string{disabledSub2APIResponse}, finish: true, blocked: true},
+		{name: "ordinary answer", parts: []string{"A short ", "answer."}, finish: true, done: true},
+		{name: "prefix then ordinary answer", parts: []string{"\n⚠ This service ", "is available again."}, finish: true, done: true},
+		{name: "notice then explanation", parts: []string{disabledSub2APIResponse, "This is an example notification."}, finish: true, done: true},
+		{name: "truncated prefix", parts: []string{"\n⚠ This service has been disabled"}},
+		{name: "notice without terminal is unconfirmed", parts: []string{disabledSub2APIResponse}},
+		{name: "tool after prefix", parts: []string{"\n⚠ This service "}, extraDelta: gin.H{"tool_calls": []any{gin.H{"index": 0, "id": "call_1", "type": "function", "function": gin.H{"name": "help", "arguments": "{}"}}}}, finish: true, done: true},
+		{name: "ordinary refusal", extraDelta: gin.H{"refusal": "I cannot help with that."}, finish: true, done: true},
+		{name: "bounded metadata buffering", padding: strings.Repeat("x", 64<<10), parts: []string{disabledSub2APIResponse}, finish: true, done: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstream strings.Builder
+			appendFrame := func(frame gin.H) {
+				data, err := common.Marshal(frame)
+				require.NoError(t, err)
+				upstream.WriteString("data: " + string(data) + "\n\n")
+			}
+			if tc.padding != "" {
+				appendFrame(gin.H{"choices": []any{}, "system_fingerprint": tc.padding})
+			}
+			for _, part := range tc.parts {
+				appendFrame(gin.H{"choices": []any{gin.H{"index": 0, "delta": gin.H{"role": "assistant", "content": part}}}})
+			}
+			if tc.extraDelta != nil {
+				appendFrame(gin.H{"choices": []any{gin.H{"index": 0, "delta": tc.extraDelta}}})
+			}
+			if tc.finish {
+				appendFrame(gin.H{"choices": []any{gin.H{"index": 0, "delta": gin.H{}, "finish_reason": "stop"}}})
+			}
+			appendFrame(gin.H{"choices": []any{}, "usage": gin.H{"prompt_tokens": 45673, "completion_tokens": 50, "total_tokens": 45723}})
+			if tc.done {
+				upstream.WriteString("data: [DONE]\n\n")
+			}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				OriginModelName: "gemini-4-carbon", IsStream: true, ShouldIncludeUsage: true,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeSub2API, UpstreamModelName: "gemini-4-carbon"}}
+			usage, apiErr := openai.OaiStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(upstream.String()))})
+			if tc.blocked {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCode("upstream_service_disabled"), apiErr.GetErrorCode())
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				assert.Nil(t, usage)
+				assert.Empty(t, recorder.Body.String())
+				return
+			}
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 45673, usage.PromptTokens)
+			assert.Equal(t, 50, usage.CompletionTokens)
+			var text strings.Builder
+			for line := range strings.SplitSeq(recorder.Body.String(), "\n") {
+				data, ok := strings.CutPrefix(line, "data: ")
+				if !ok || data == "[DONE]" {
+					continue
+				}
+				var frame dto.ChatCompletionsStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(data, &frame))
+				for _, choice := range frame.Choices {
+					text.WriteString(choice.Delta.GetContentString())
+				}
+			}
+			assert.Equal(t, strings.Join(tc.parts, ""), text.String(), "release the original frames without dropping or duplicating content")
+			if tc.extraDelta != nil {
+				assert.Contains(t, recorder.Body.String(), "help")
+			}
+		})
+	}
+}
