@@ -2,12 +2,15 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -114,18 +117,38 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 }
 
 func formatUserLogs(logs []*Log, startIdx int) {
-	for i := range logs {
-		logs[i].ChannelName = ""
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
+	for i, log := range logs {
+		formatUserLog(log, startIdx+i+1)
 	}
-	assignDisplayLogIds(logs, startIdx)
+}
+
+func formatUserLog(log *Log, displayID int) {
+	log.Id = displayID
+	if log.Type != LogTypeError {
+		log.ChannelName = ""
+		log.Other = log.formatLogOtherJSON(logOtherVisibilityUser)
+		return
+	}
+
+	item, code := publicUsageError(log)
+	publicStatus, key := relaytypes.PublicError(item.ErrorStatus, code)
+	_, message := i18n.PublicError(nil, item.ErrorStatus, code)
+	other := NewLogOther()
+	other.SetPublic("status_code", publicStatus)
+	if item.ErrorCode != "" {
+		other.SetPublic("error_code", item.ErrorCode)
+	}
+	other.SetPublic(logOtherContentPartsKey, []*common.Message{common.NewMessage("status_code={{status}}, "+key, map[string]any{"status": publicStatus})})
+	*log = *item.Log
+	log.Content = fmt.Sprintf("status_code=%d, %s", publicStatus, message)
+	log.Other = other.JSONString()
 }
 
 // FormatAdminLogs removes root-only diagnostics while retaining operational
 // admin_info. Root callers must not pass their results through this formatter.
 func FormatAdminLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityAdmin)
+		logs[i].Other = logs[i].formatLogOtherJSON(logOtherVisibilityAdmin)
 	}
 }
 
@@ -133,7 +156,7 @@ func FormatAdminLogs(logs []*Log) {
 // without removing root-only diagnostics.
 func FormatRootLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityRoot)
+		logs[i].Other = logs[i].formatLogOtherJSON(logOtherVisibilityRoot)
 	}
 }
 
@@ -647,7 +670,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 			}
 			log.ChannelName = name
 		}
-		log.Other = formatLogOtherJSON(log.Other, visibility)
+		log.Other = log.formatLogOtherJSON(visibility)
 		return fn(log)
 	})
 }
@@ -662,9 +685,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 	count := 0
 	return streamLogs(selectDisplayLogType(tx, filter.Type), "logs.id desc", func(log *Log) error {
 		count++
-		log.Id = count
-		log.ChannelName = ""
-		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+		formatUserLog(log, count)
 		return fn(log)
 	})
 }

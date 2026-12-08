@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -103,5 +104,19 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	upstreamURLs := common.UpstreamAddresses(c)
+	content := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	if err.UpstreamBody != "" {
+		body := common.MaskSensitiveInfo(err.UpstreamBody, upstreamURLs...)
+		if !strings.Contains(content, body) {
+			content += ", body: " + body
+		}
+	}
+	// Providers can echo credentials verbatim in either structured details or plain text.
+	for _, key := range []constant.ContextKey{constant.ContextKeyChannelKey, constant.ContextKeyTokenKey} {
+		if secret := common.GetContextKeyString(c, key); secret != "" {
+			content = strings.ReplaceAll(content, secret, "***")
+		}
+	}
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, content, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 }

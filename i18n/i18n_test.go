@@ -47,6 +47,31 @@ func TestLanguageFromUserSetting(t *testing.T) {
 	}
 }
 
+func TestPublicErrorReturnsOnlyLocalMessages(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
+	c.Request.Header.Set("Accept-Language", "zh-CN")
+	for _, tc := range []struct {
+		status      int
+		code        string
+		wantStatus  int
+		wantMessage string
+	}{
+		{502, "E90017", 502, "服务暂时不可用。"},
+		{529, "E90017", 529, "服务暂时不可用。"},
+		{418, "E90017", 418, "请求未能完成。"},
+		{400, "E90017", 400, "请求未能完成。"},
+		{400, "content_policy_violation", 400, "请求未通过内容安全检查。"},
+		{400, "DataInspectionFailed", 400, "请求未通过内容安全检查。"},
+		{200, "content_policy_violation", 502, "服务暂时不可用。"},
+		{600, "E90017", 502, "服务暂时不可用。"},
+	} {
+		status, message := PublicError(c, tc.status, tc.code)
+		assert.Equal(t, tc.wantStatus, status)
+		assert.Equal(t, tc.wantMessage, message)
+	}
+}
+
 // TokenAuth puts the user's settings into the request. A user who saved no
 // language must not be loaded again, which would cost a cache or database read
 // on every relay request; a request without loaded settings still loads them.
@@ -132,6 +157,9 @@ func TestLocalesRenderEveryKey(t *testing.T) {
 		}
 		return true
 	})
+	for _, id := range publicErrorMessageIDs {
+		declared = append(declared, id)
+	}
 	slices.Sort(declared)
 
 	keysByLang := make(map[string][]string)

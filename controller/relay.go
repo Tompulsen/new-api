@@ -25,7 +25,6 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -73,7 +72,6 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
-	requestId := c.GetString(common.RequestIdKey)
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
@@ -86,7 +84,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
-			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
+			logger.LogError(c, common.LocalLogPreview(err.Error()))
 			return
 		}
 		defer ws.Close()
@@ -105,8 +103,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
-			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				writeRelayStreamError(c, relayFormat, newAPIError)
@@ -117,16 +113,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
-			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
-				})
+				_, public := i18n.PublicOpenAIError(c, newAPIError.StatusCode, string(newAPIError.GetErrorCode()))
+				helper.WssError(c, ws, public)
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
-				})
+				c.JSON(i18n.PublicRelayErrorBody(c, relayFormat, newAPIError.StatusCode, string(newAPIError.GetErrorCode())))
 			}
 		}
 	}()
@@ -278,13 +268,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
-	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
-		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
-		return
-	}
-	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	helper.Done(c)
+	helper.WritePublicStreamError(c, format, apiError)
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.
@@ -293,26 +277,16 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 func CountClaudeTokens(c *gin.Context) {
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
-			},
-		})
+		logger.LogError(c, common.LocalLogPreview(err.Error()))
+		c.JSON(i18n.PublicRelayErrorBody(c, types.RelayFormatClaude, http.StatusBadRequest, string(types.ErrorCodeInvalidRequest)))
 		return
 	}
 
 	info := relaycommon.GenRelayInfoClaude(c, request)
 	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "api_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
-			},
-		})
+		logger.LogError(c, common.LocalLogPreview(err.Error()))
+		c.JSON(i18n.PublicRelayErrorBody(c, types.RelayFormatClaude, http.StatusInternalServerError, ""))
 		return
 	}
 
@@ -382,7 +356,7 @@ func RelayMidjourney(c *gin.Context) {
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"description": fmt.Sprintf("failed to generate relay info: %s", err.Error()),
+			"description": publicTaskError(c, http.StatusInternalServerError, "").Message,
 			"type":        "upstream_error",
 			"code":        4,
 		})
@@ -403,9 +377,10 @@ func RelayMidjourney(c *gin.Context) {
 			if reportErr.StatusCode >= http.StatusInternalServerError {
 				code = constant.MjErrorUnknown
 			}
-			c.JSON(reportErr.StatusCode, gin.H{
-				"description": common.MessageWithRequestId(reportErr.Error(), c.GetString(common.RequestIdKey)),
-				"type":        string(reportErr.GetErrorCode()),
+			public := publicTaskError(c, reportErr.StatusCode, string(reportErr.GetErrorCode()))
+			c.JSON(public.StatusCode, gin.H{
+				"description": public.Message,
+				"type":        public.Code,
 				"code":        code,
 			})
 			return
@@ -420,16 +395,20 @@ func RelayMidjourney(c *gin.Context) {
 	log.Println(mjErr)
 	if mjErr != nil {
 		policy.Successful = false
-		statusCode := http.StatusBadRequest
-		if mjErr.Code == 30 {
+		statusCode := mjErr.HTTPStatus
+		if statusCode == 0 && mjErr.Code == constant.MjRequestError {
+			statusCode = http.StatusBadRequest
+		}
+		if statusCode == 0 && mjErr.Code == 30 {
 			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
-		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
-		c.JSON(statusCode, gin.H{
-			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
+		status, failure := service.PublicMidjourneyFailure(c, statusCode, mjErr.Code)
+		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, status)
+		c.JSON(status, gin.H{
+			"description": failure.Description,
 			"type":        "upstream_error",
-			"code":        mjErr.Code,
+			"code":        failure.Code,
 		})
 		channelId := c.GetInt("channel_id")
 		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
@@ -475,15 +454,7 @@ func RelayNotFound(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, private, max-age=0")
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
-	err := types.OpenAIError{
-		Message: fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path),
-		Type:    "invalid_request_error",
-		Param:   "",
-		Code:    "",
-	}
-	c.JSON(http.StatusNotFound, gin.H{
-		"error": err,
-	})
+	c.JSON(i18n.PublicRelayErrorBody(c, types.RelayFormatOpenAI, http.StatusNotFound, ""))
 }
 
 // RelayTaskPluginEndpoint keeps unclaimed shared-endpoint traffic on its
@@ -519,7 +490,7 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 func RelayTaskFetch(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{
+		respondTaskError(c, &taskdto.TaskError{
 			Code:       "gen_relay_info_failed",
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
@@ -937,7 +908,7 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	}
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedRoute); ok && pinned.Plugin != nil && pinned.Route.Render != "" {
-			view, err := service.BuildTaskPluginView(outcome.Task)
+			view, err := service.BuildTaskPluginViewForRequest(c, outcome.Task)
 			requestValue, _ := c.Get(pluginruntime.ContextKeyRouteRequest)
 			requestContext, _ := requestValue.(pluginruntime.RouteRequestContext)
 			if err == nil {
@@ -964,7 +935,7 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == "openai_video" && pinned.Operation.Name == "create" {
 			diagnostics.present(outcome.Task, "openai_video_create")
-			c.JSON(http.StatusOK, outcome.Task.ToOpenAIVideo())
+			c.JSON(http.StatusOK, service.PublicTaskVideo(c, outcome.Task))
 			return
 		}
 	}
@@ -996,12 +967,23 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	respondTaskError(c, taskErr)
 }
 
-// respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
-func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+// publicTaskError constructs a client response from the status and a known public
+// code. The original task error, including vendor data, remains available to diagnostics.
+func publicTaskError(c *gin.Context, status int, code string) *taskdto.TaskError {
+	status, message := i18n.PublicError(c, status, code)
+	publicCode := string(types.PublicErrorCode(code))
+	if code == "task_timeout" && status == http.StatusGatewayTimeout {
+		publicCode = code
 	}
-	c.JSON(taskErr.StatusCode, taskErr)
+	if publicCode == "" {
+		publicCode = "request_failed"
+	}
+	return &taskdto.TaskError{Code: publicCode, Message: message, StatusCode: status}
+}
+
+func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
+	public := publicTaskError(c, taskErr.StatusCode, taskErr.Code)
+	c.JSON(public.StatusCode, public)
 }
 
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.

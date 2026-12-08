@@ -123,7 +123,8 @@ func TestRealtimeClientEvents(t *testing.T) {
 	assert.Equal(t, "error", answer.Get("type").Str)
 	assert.Equal(t, "request_rejected", answer.Get("error.code").Str)
 	assert.Equal(t, "evt_3", answer.Get("error.event_id").Str)
-	assert.Contains(t, answer.Get("error.message").Str, "Blocked (code: blocked.rt)")
+	assert.Contains(t, answer.Get("error.message").Str, "req-1")
+	assert.NotContains(t, answer.Get("error.message").Str, "blocked.rt")
 
 	audio := []byte(`{"type":"input_audio_buffer.append","audio":"` + strings.Repeat("A", 64<<10) + `"}`)
 	for range 3 {
@@ -263,7 +264,8 @@ func TestRealtimeReplyStops(t *testing.T) {
 			stop := gjson.Parse(session.client[2])
 			assert.Equal(t, "error", stop.Get("type").Str)
 			assert.Equal(t, "response_rejected", stop.Get("error.code").Str)
-			assert.Contains(t, stop.Get("error.message").Str, "(code: "+tc.code+")")
+			assert.Contains(t, stop.Get("error.message").Str, "req-1")
+			assert.NotContains(t, stop.Get("error.message").Str, tc.code)
 			done := gjson.Parse(session.client[3])
 			assert.Equal(t, "response.done", done.Get("type").Str)
 			assert.Equal(t, tc.kept, done.Get(tc.path).Str)

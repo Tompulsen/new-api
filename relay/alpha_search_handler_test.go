@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,6 +56,43 @@ func TestBuildAlphaSearchRequestBodyNoMappingKeepsRawBytes(t *testing.T) {
 	out, err := buildAlphaSearchRequestBody(raw, "gpt-5.1", "gpt-5.1")
 	require.NoError(t, err)
 	assert.Equal(t, raw, out)
+}
+
+func TestAlphaSearchResponseInspectsLargeJSONBeforeWriting(t *testing.T) {
+	result := strings.Repeat("a", 2<<20)
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"large success", `{"results":[{"text":"` + result + `","error":"search result content"}]}`, 0},
+		{"late failure", `{"padding":"` + result + `","error":{"message":"private diagnostics","code":401}}`, http.StatusBadGateway},
+		{"Google error", `{"error":{"message":"private diagnostics","code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusTooManyRequests},
+		{"explicit status wins", `{"status_code":503,"error":{"message":"private diagnostics","code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusServiceUnavailable},
+		{"boolean error", `{"error":true,"message":"private diagnostics"}`, http.StatusBadGateway},
+		{"numeric error", `{"error":12,"message":"private diagnostics"}`, http.StatusBadGateway},
+		{"list error", `{"error":["private diagnostics"]}`, http.StatusBadGateway},
+		{"empty error list", `{"error":[],"results":[]}`, 0},
+		{"null error", `{"error":null,"results":[]}`, 0},
+		{"false error", `{"error":false,"results":[]}`, 0},
+		{"zero error", `{"error":0,"results":[]}`, 0},
+		{"unexpected SSE", "event: error\ndata: private diagnostics\n\n", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}
+			apiErr := writeAlphaSearchResponse(c, resp)
+			if tc.wantStatus > 0 {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+				assert.Empty(t, recorder.Body.Bytes())
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.True(t, bytes.Equal(recorder.Body.Bytes(), []byte(tc.body)))
+		})
+	}
 }
 
 // A single model is rewritten where it stands. Routing reads the first
@@ -113,6 +151,7 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 	tests := []struct {
 		name, path, body, response string
 		channelType, status        int
+		errorStatus                int
 		settled                    []int
 		refunded                   bool
 	}{
@@ -124,7 +163,10 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			response: `{"title":"Example Domain","content":"# Example Domain"}`, channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
 		{name: "fetch failure keeps its status", path: fetch, body: `{"url":"https://example.com/missing"}`,
 			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","param":null,"code":"invalid_request_error"}}`,
-			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound},
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound, errorStatus: http.StatusNotFound},
+		{name: "failure envelope in a 200 response is not written or billed", path: fetch, body: `{"url":"https://example.com/"}`,
+			response:    `{"error":{"message":"provider-private message","status_code":429},"content":"provider-private metadata"}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, errorStatus: http.StatusTooManyRequests},
 		{name: "search through a New API channel", path: search, body: `{"query":"deepseek"}`,
 			response: results, channelType: constant.ChannelTypeNewAPI, status: http.StatusOK, settled: []int{375}},
 		{name: "channel without the endpoint", path: search, body: `{"query":"deepseek"}`, channelType: constant.ChannelTypeOpenAI},
@@ -137,6 +179,9 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 				gotPath = r.URL.Path
 				gotBody, _ = io.ReadAll(r.Body)
 				w.Header().Set("Content-Type", "application/json")
+				if tc.status == http.StatusNotFound {
+					w.Header().Set("X-Request-Id", "current-provider-id")
+				}
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.response)
 			}))
@@ -145,6 +190,7 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(common.UpstreamRequestIdKey, "previous-provider-id")
 			routingName := map[string]string{search: constant.DeepSeekSearchModel, fetch: constant.DeepSeekFetchModel}[tc.path]
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, routingName)
 			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
@@ -174,9 +220,15 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			assert.Equal(t, tc.body, string(gotBody))
 			assert.Equal(t, tc.settled, settlement.settled)
 			assert.Equal(t, tc.refunded, settlement.refunded)
-			if tc.status != http.StatusOK {
+			if tc.status == http.StatusNotFound {
+				assert.Equal(t, "current-provider-id", c.GetString(common.UpstreamRequestIdKey))
+			} else {
+				assert.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+			}
+			if tc.errorStatus != 0 {
 				require.NotNil(t, apiErr)
-				assert.Equal(t, tc.status, apiErr.StatusCode)
+				assert.Equal(t, tc.errorStatus, apiErr.StatusCode)
+				assert.Empty(t, recorder.Body.String())
 				return
 			}
 			require.Nil(t, apiErr)

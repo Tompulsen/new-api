@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -294,6 +295,17 @@ func ObjectData(c *gin.Context, object any) error {
 
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
+}
+
+// WritePublicStreamError terminates a committed stream in the client's protocol.
+func WritePublicStreamError(c *gin.Context, format types.RelayFormat, err *types.NewAPIError) {
+	_, body := i18n.PublicRelayErrorBody(c, format, err.StatusCode, string(err.GetErrorCode()))
+	if format == types.RelayFormatClaude {
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: body["error"]})
+		return
+	}
+	_ = ObjectData(c, body)
+	Done(c)
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

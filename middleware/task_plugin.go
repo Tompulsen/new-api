@@ -26,7 +26,6 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	taskjsplugin "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -1507,7 +1506,7 @@ func renderTaskPluginQuery(
 			abortTaskPluginRouteError(c, http.StatusNotFound)
 			return
 		}
-		view, viewErr := service.BuildTaskPluginView(task)
+		view, viewErr := service.BuildTaskPluginViewForRequest(c, task)
 		if viewErr != nil {
 			abortTaskPluginRouteError(c, http.StatusInternalServerError)
 			return
@@ -1655,12 +1654,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 	if !exists || !ok || pinned.Plugin == nil {
 		return false
 	}
-	sanitized := sanitizedTaskPluginError(taskErr.StatusCode, taskErr.Message)
-	if requestplugin.Stopped(taskErr) {
-		// A request plugin's stop keeps its code and message, as on chat
-		// routes.
-		sanitized.Code, sanitized.Message, sanitized.Retryable = taskErr.Code, taskErr.Message, false
-	}
+	sanitized := sanitizedTaskPluginError(c, taskErr.StatusCode, taskErr.Code)
 	requestID := c.GetString(common.RequestIdKey)
 	hasRenderer, err := pinned.Plugin.Engine.HasCallablePath(c.Request.Context(), "native", "error")
 	requestValue, exists := c.Get(pluginruntime.ContextKeyRouteRequest)
@@ -1718,7 +1712,7 @@ func abortTaskPluginRouteError(c *gin.Context, status int) {
 }
 
 func abortTaskPluginRouteErrorDetail(c *gin.Context, status int, detail string) {
-	taskErr := sanitizedTaskPluginError(status, detail)
+	taskErr := sanitizedTaskPluginError(c, status, "")
 	c.Abort()
 	if RespondTaskPluginError(c, &dto.TaskError{Code: taskErr.Code, Message: detail, StatusCode: taskErr.HTTPStatus}) {
 		return
@@ -1734,33 +1728,27 @@ func abortTaskPluginRouteErrorDetail(c *gin.Context, status int, detail string) 
 	})
 }
 
-func sanitizedTaskPluginError(status int, detail string) dto.TaskPluginError {
-	var taskErr dto.TaskPluginError
+func sanitizedTaskPluginError(c *gin.Context, status int, code string) dto.TaskPluginError {
+	status, message := i18n.PublicError(c, status, code)
+	taskErr := dto.TaskPluginError{Code: "invalid_request", HTTPStatus: status, Message: message}
 	switch status {
-	case http.StatusBadRequest:
-		taskErr = dto.TaskPluginError{Code: "invalid_request", Message: "Invalid request", HTTPStatus: status}
 	case http.StatusUnauthorized:
-		taskErr = dto.TaskPluginError{Code: "authentication_error", Message: "Authentication failed", HTTPStatus: status}
+		taskErr.Code = "authentication_error"
 	case http.StatusForbidden:
-		taskErr = dto.TaskPluginError{Code: "permission_denied", Message: "Access denied", HTTPStatus: status}
+		taskErr.Code = "permission_denied"
 	case http.StatusNotFound:
-		taskErr = dto.TaskPluginError{Code: "task_not_found", Message: "Task not found", HTTPStatus: status}
+		taskErr.Code = "task_not_found"
 	case http.StatusConflict:
-		taskErr = dto.TaskPluginError{Code: "request_conflict", Message: "Request conflict", HTTPStatus: status}
+		taskErr.Code = "request_conflict"
 	case http.StatusTooManyRequests:
-		taskErr = dto.TaskPluginError{Code: "rate_limit_exceeded", Message: "Too many requests", HTTPStatus: status, Retryable: true}
+		taskErr.Code, taskErr.Retryable = "rate_limit_exceeded", true
 	default:
-		if status < 400 || status > 599 {
-			status = http.StatusInternalServerError
-		}
-		if status < 500 {
-			taskErr = dto.TaskPluginError{Code: "invalid_request", Message: "Invalid request", HTTPStatus: status}
-		} else {
-			taskErr = dto.TaskPluginError{Code: "server_error", Message: "Task request failed", HTTPStatus: status, Retryable: status >= 500}
+		if status >= 500 {
+			taskErr.Code, taskErr.Retryable = "server_error", true
 		}
 	}
-	if detail != "" && taskErr.HTTPStatus < 500 {
-		taskErr.Message = detail
+	if publicCode := types.PublicErrorCode(code); publicCode != "" {
+		taskErr.Code = string(publicCode)
 	}
 	return taskErr
 }
@@ -1839,7 +1827,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 		)
 		var requestBody map[string]any
 		if err := common.UnmarshalBodyReusable(c, &requestBody); err != nil {
-			c.AbortWithStatusJSON(invalidRequestStatus(err), gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+			abortWithOpenAiMessage(c, invalidRequestStatus(err), err.Error(), types.ErrorCodeInvalidRequest)
 			return
 		}
 		modelName, _ := requestBody["model"].(string)
@@ -1861,7 +1849,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 			}
 			if folded != "" {
 				if rewriteErr := rewriteTaskPluginJSONModel(c, folded); rewriteErr != nil {
-					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": rewriteErr.Error(), "type": "invalid_request_error"}})
+					abortWithOpenAiMessage(c, http.StatusBadRequest, rewriteErr.Error(), types.ErrorCodeInvalidRequest)
 					return
 				}
 				requestBody["model"] = folded
@@ -1877,7 +1865,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 				raw, err = storage.Bytes()
 			}
 			if err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+				abortWithOpenAiMessage(c, http.StatusBadRequest, err.Error(), types.ErrorCodeInvalidRequest)
 				return
 			}
 			c.Set(pluginruntime.ContextKeyRequestBodyText, json.RawMessage(raw))

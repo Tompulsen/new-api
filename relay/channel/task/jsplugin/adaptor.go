@@ -1267,6 +1267,9 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	if !claimed {
 		return nil, fmt.Errorf("plugin does not claim openai_video")
 	}
+	if task.Status == model.TaskStatusFailure {
+		return common.Marshal(service.PublicTaskVideo(nil, task))
+	}
 	view, err := service.BuildTaskPluginView(task)
 	if err != nil {
 		return nil, err

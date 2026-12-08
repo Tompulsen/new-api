@@ -27,6 +27,7 @@ type MidjourneyRequest struct {
 }
 
 type MidjourneyResponse struct {
+	HTTPStatus  int    `json:"-"` // HTTP status of a failed upstream exchange.
 	Code        int    `json:"code"`
 	Description string `json:"description"`
 	Properties  any    `json:"properties"`

@@ -700,7 +700,8 @@ export function prepareRequest(ctx, req) {
 				return
 			}
 			assert.GreaterOrEqual(t, outcome.status, http.StatusBadRequest)
-			assert.Contains(t, outcome.body, tc.message)
+			assert.Equal(t, "Internal service error.", gjson.Get(outcome.body, "error.message").Str)
+			assert.NotContains(t, outcome.body, tc.message)
 			assert.Empty(t, requests, "a failed prepareRequest applies nothing and sends nothing")
 			assert.Zero(t, outcome.quota)
 		})
@@ -946,7 +947,8 @@ func TestPluginConverterLeavesErrorsToTheHost(t *testing.T) {
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
 	assert.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
-	assert.Contains(t, outcome.body, "bad prompt")
+	assert.Equal(t, "The request could not be completed.", gjson.Get(outcome.body, "error.message").Str)
+	assert.NotContains(t, outcome.body, "bad prompt")
 	assert.Zero(t, outcome.quota)
 }
 
@@ -1036,7 +1038,8 @@ export function convertStreamEvent() { throw new Error("a native response skips 
 	}
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 	assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
-	assert.Contains(t, outcome.body, "vendor said slow down")
+	assert.Equal(t, "Too many requests. Please try again later.", gjson.Get(outcome.body, "error.message").Str)
+	assert.NotContains(t, outcome.body, "vendor said slow down")
 	assert.Zero(t, outcome.quota)
 }
 
@@ -1129,10 +1132,10 @@ func respondWith(status int, contentType, body string) func(w http.ResponseWrite
 func TestPluginConverterMapsVendorErrors(t *testing.T) {
 	const rateLimited = `{"code":1302,"msg":"too many requests"}`
 	protocols := map[string]struct{ path, body, format string }{
-		"chat":      {path: "/v1/chat/completions", body: relayTestBody, format: `"code":"1302"`},
-		"responses": {path: "/v1/responses", body: `{"model":"` + relayTestModel + `","input":"hello there"}`, format: `"code":"1302"`},
-		"messages":  {path: "/v1/messages", body: `{"model":"` + relayTestModel + `","max_tokens":32,"messages":[{"role":"user","content":"hello there"}]}`, format: `"type":"error"`},
-		"gemini":    {path: "/v1beta/models/" + relayTestModel + ":generateContent", body: `{"contents":[{"role":"user","parts":[{"text":"hello there"}]}]}`, format: `"code":"1302"`},
+		"chat":      {path: "/v1/chat/completions", body: relayTestBody, format: `"code":"request_failed"`},
+		"responses": {path: "/v1/responses", body: `{"model":"` + relayTestModel + `","input":"hello there"}`, format: `"code":"request_failed"`},
+		"messages":  {path: "/v1/messages", body: `{"model":"` + relayTestModel + `","max_tokens":32,"messages":[{"role":"user","content":"hello there"}]}`, format: `"type":"rate_limit_error"`},
+		"gemini":    {path: "/v1beta/models/" + relayTestModel + ":generateContent", body: `{"contents":[{"role":"user","parts":[{"text":"hello there"}]}]}`, format: `"code":"request_failed"`},
 	}
 	for name, protocol := range protocols {
 		t.Run("200 with an error code on "+name, func(t *testing.T) {
@@ -1144,7 +1147,8 @@ func TestPluginConverterMapsVendorErrors(t *testing.T) {
 			outcome := harness.post(t, protocol.path, protocol.body)
 
 			assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
-			assert.Contains(t, outcome.body, "too many requests")
+			assert.Equal(t, "Too many requests. Please try again later.", gjson.Get(outcome.body, "error.message").Str)
+			assert.NotContains(t, outcome.body, "1302")
 			assert.Contains(t, outcome.body, protocol.format, "the error comes in the client's protocol")
 			assert.Len(t, harness.upstream.captured(), 1)
 			assert.Zero(t, outcome.quota, "an error reply is refunded")
@@ -1159,8 +1163,10 @@ func TestPluginConverterMapsVendorErrors(t *testing.T) {
 		outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
 		assert.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
-		assert.Contains(t, outcome.body, "prompt too long")
-		assert.Contains(t, outcome.body, `"code":"1214"`)
+		assert.Equal(t, "The request could not be completed.", gjson.Get(outcome.body, "error.message").Str)
+		assert.NotContains(t, outcome.body, "prompt too long")
+		assert.Equal(t, "request_failed", gjson.Get(outcome.body, "error.code").Str)
+		assert.NotContains(t, outcome.body, "1214")
 		assert.Zero(t, outcome.quota)
 	})
 	for name, tc := range map[string]struct {
@@ -1205,7 +1211,8 @@ func TestPluginStreamErrors(t *testing.T) {
 
 		assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
 		assert.False(t, strings.HasPrefix(outcome.header.Get("Content-Type"), "text/event-stream"))
-		assert.Contains(t, outcome.body, "busy")
+		assert.Equal(t, "Too many requests. Please try again later.", gjson.Get(outcome.body, "error.message").Str)
+		assert.NotContains(t, outcome.body, "busy")
 		assert.Zero(t, outcome.quota)
 	})
 
@@ -1465,7 +1472,8 @@ export function signRequest(ctx, req) {
 			outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
 			assert.GreaterOrEqual(t, outcome.status, http.StatusBadRequest, outcome.body)
-			assert.Contains(t, outcome.body, "path must start with a single /")
+			assert.Equal(t, "Internal service error.", gjson.Get(outcome.body, "error.message").Str)
+			assert.NotContains(t, outcome.body, "path must start with a single /")
 			assert.Empty(t, harness.upstream.captured())
 			assert.Zero(t, outcome.quota)
 		})
@@ -1902,7 +1910,8 @@ func TestPluginConverterRequestFailures(t *testing.T) {
 				Error struct{ Message string } `json:"error"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(outcome.body), &reply))
-			assert.Contains(t, reply.Error.Message, message)
+			assert.Equal(t, "Internal service error.", reply.Error.Message)
+			assert.NotContains(t, outcome.body, message)
 			assert.Empty(t, harness.upstream.captured())
 			assert.Zero(t, outcome.quota)
 		})
@@ -1913,7 +1922,8 @@ func TestPluginConverterRequestFailures(t *testing.T) {
 		outcome := harness.post(t, "/v1/embeddings", `{"model":"`+relayTestModel+`","input":"hello there"}`)
 
 		assert.GreaterOrEqual(t, outcome.status, http.StatusBadRequest, outcome.body)
-		assert.Contains(t, outcome.body, "$file markers need a multipart client request")
+		assert.Equal(t, "Internal service error.", gjson.Get(outcome.body, "error.message").Str)
+		assert.NotContains(t, outcome.body, "$file markers need a multipart client request")
 		assert.Empty(t, harness.upstream.captured())
 		assert.Zero(t, outcome.quota)
 	})
@@ -2037,7 +2047,8 @@ export function outbound(ctx, req) {
 	harness.install(t, channel)
 	outcome = harness.post(t, "/v1/chat/completions", relayTestBody)
 	assert.Equal(t, http.StatusBadRequest, outcome.status)
-	assert.Contains(t, outcome.body, "Not for this channel (code: blocked.upstream)")
+	assert.Equal(t, "Request denied.", gjson.Get(outcome.body, "error.message").Str)
+	assert.NotContains(t, outcome.body, "Not for this channel (code: blocked.upstream)")
 	assert.Contains(t, outcome.body, "request_rejected")
 	assert.Empty(t, harness.upstream.captured())
 	assert.Zero(t, outcome.quota)
@@ -2053,7 +2064,8 @@ export function outbound(ctx, req) {
 	setInstances(`[{"id":"door","name":"Door","plugin":"rp-relay","enabled":true,"global":true,"config":{"reject":"ingress"}}]`)
 	outcome = harness.post(t, "/v1/chat/completions", relayTestBody)
 	assert.Equal(t, http.StatusBadRequest, outcome.status)
-	assert.Contains(t, outcome.body, "Not at the door (code: blocked.door)")
+	assert.Equal(t, "Request denied.", gjson.Get(outcome.body, "error.message").Str)
+	assert.NotContains(t, outcome.body, "Not at the door (code: blocked.door)")
 	assert.Empty(t, harness.upstream.captured())
 	errorLog = model.Log{}
 	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeError).Order("id DESC").First(&errorLog).Error)
@@ -2234,7 +2246,8 @@ export function reply(ctx, res) {
 	require.Equal(t, http.StatusOK, stopped.status, stopped.body)
 	assert.Equal(t, opening[:len(opening)-24], streamText(stopped.body))
 	assert.Contains(t, stopped.body, `"code":"response_rejected"`)
-	assert.Contains(t, stopped.body, "Not in replies (code: reply.blocked)")
+	assert.Contains(t, stopped.body, `"message":"Request denied."`)
+	assert.NotContains(t, stopped.body, "reply.blocked")
 	assert.True(t, strings.HasSuffix(stopped.body, "data: [DONE]\n\n"), stopped.body)
 	assert.NotContains(t, stopped.body, "forbidden")
 	assert.Eventually(t, canceled.Load, time.Second, 10*time.Millisecond, "the upstream request was canceled")
@@ -2280,7 +2293,7 @@ export function ingress(ctx, req) {
 	assert.Equal(t, http.StatusBadRequest, outcome.status)
 	assert.Equal(t, int64(4), gjson.Get(outcome.body, "code").Int(), outcome.body)
 	assert.Equal(t, "request_rejected", gjson.Get(outcome.body, "type").Str)
-	assert.Contains(t, gjson.Get(outcome.body, "description").Str, "No mj_proxy (code: blocked.mj)")
+	assert.Equal(t, "Request denied.", gjson.Get(outcome.body, "description").Str)
 	assert.Empty(t, harness.upstream.captured())
 	assert.Zero(t, outcome.quota)
 	var errorLog model.Log

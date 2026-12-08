@@ -202,7 +202,12 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
 				assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
 			}
-			if tc.failWrite == 0 {
+			if tc.failWrite == 0 && tc.responseStatus == "failed" {
+				assert.Contains(t, writer.Body.String(), `"result":"image-data"`)
+				assert.Contains(t, writer.Body.String(), `"input_tokens":7`)
+				assert.Contains(t, writer.Body.String(), `"total_tokens":12`)
+				assert.Contains(t, writer.Body.String(), `"code":"request_failed"`)
+			} else if tc.failWrite == 0 {
 				assert.Contains(t, writer.Body.String(), payload+"\n\n")
 			} else {
 				assert.ErrorIs(t, info.StreamStatus.EndError, writer.writeErr)

@@ -1,9 +1,10 @@
 package controller
 
 import (
-	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -67,13 +69,23 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 		ChannelName: "snapshot-channel",
 		AutoBan:     false,
 	}
-	apiErr := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+	const upstreamKey = "private-channel-credential"
+	common.SetContextKey(ctx, constant.ContextKeyChannelKey, upstreamKey)
+	ctx.Set(common.UpstreamRequestIdKey, "private-upstream-id")
+	apiErr := service.RelayErrorHandler(ctx.Request.Context(), &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"upstream failed","code":"vendor_outage"},"diagnostic":"maintenance","echo":"` + upstreamKey + `"}`)),
+	}, false)
 
 	processChannelError(ctx, channelSnapshot, apiErr, nil)
 
 	var stored model.Log
 	require.NoError(t, database.First(&stored).Error)
 	assert.Equal(t, channelSnapshot.ChannelId, stored.ChannelId)
+	assert.Contains(t, stored.Content, "maintenance")
+	assert.Contains(t, stored.Content, "vendor_outage")
+	assert.NotContains(t, stored.Content, upstreamKey)
+	assert.Equal(t, "private-upstream-id", stored.UpstreamRequestId)
 	storedOther, err := common.StrToMap(stored.Other)
 	require.NoError(t, err)
 	assert.Equal(t, float64(http.StatusBadGateway), storedOther["status_code"])
@@ -88,8 +100,10 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)
 	require.Len(t, logs, 1)
-	assert.Equal(t, channelSnapshot.ChannelId, logs[0].ChannelId)
+	assert.Zero(t, logs[0].ChannelId)
 	assert.Empty(t, logs[0].ChannelName)
+	assert.Empty(t, logs[0].UpstreamRequestId)
+	assert.NotContains(t, logs[0].Content, "maintenance")
 	userOther, err := common.StrToMap(logs[0].Other)
 	require.NoError(t, err)
 	assert.NotContains(t, userOther, "admin_info")

@@ -108,3 +108,24 @@ func TestBuildTaskPluginViewEncodesKeysInMapOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(reencoded), string(encoded))
 }
+
+func TestPublicTaskDataPreservesDeliveredImagesAndRedactsFailures(t *testing.T) {
+	const raw = `{"data":[{"url":"https://cdn.example/delivered.png"},{"error":{"code":"private_code","status":429,"message":"provider-secret"},"url":"https://private.example/rejected","image_index":1}],"created":1234567890123456789}`
+	data := []byte(raw)
+	result := PublicTaskData(nil, data)
+	assert.JSONEq(t, `{"data":[{"url":"https://cdn.example/delivered.png"},{"error":{"type":"new_api_error","param":"","code":"request_failed","message":"Too many requests. Please try again later."},"image_index":1}],"created":1234567890123456789}`, string(result))
+	assert.Contains(t, string(result), "1234567890123456789")
+	assert.Equal(t, raw, string(data))
+}
+
+func TestPublicTaskDataRebuildsBatchWithTopLevelFailure(t *testing.T) {
+	raw := []byte(`{"error":{"status_code":429,"message":"provider-secret"},"message":"provider-secret","code":"provider-secret","debug":"provider-secret","headers":{"x-key":"provider-secret"},"data":[{"url":"https://cdn.example/delivered.png","trace":"provider-secret"},{"error":true,"url":"https://private.example/failure","message":"provider-secret"},{"debug":"provider-secret"}]}`)
+	result := PublicTaskData(nil, raw)
+	assert.NotContains(t, string(result), "provider-secret")
+	assert.NotContains(t, string(result), "private.example")
+	assert.Contains(t, string(result), "https://cdn.example/delivered.png")
+	assert.Contains(t, string(result), "Too many requests.")
+	for _, snapshot := range []string{`{"error":null,"data":[{"url":"image"}],"metadata":"retained"}`, `{"error":false,"data":[{"error":false,"url":"image"}],"metadata":"retained"}`} {
+		assert.Equal(t, snapshot, string(PublicTaskData(nil, []byte(snapshot))))
+	}
+}

@@ -62,8 +62,9 @@ func RelayMidjourneyImage(c *gin.Context) {
 		validateErr = common.ValidateURLWithFetchSetting(midjourneyTask.ImageUrl, fetchSetting.EnableSSRFProtection, fetchSetting.AllowPrivateIp, fetchSetting.DomainFilterMode, fetchSetting.IpFilterMode, fetchSetting.DomainList, fetchSetting.IpList, fetchSetting.AllowedPorts, fetchSetting.ApplyIPFilterForDomain)
 	}
 	if validateErr != nil {
+		_, message := i18n.PublicError(c, http.StatusForbidden, "")
 		c.JSON(http.StatusForbidden, gin.H{
-			"error": fmt.Sprintf("request blocked: %v", validateErr),
+			"error": message,
 		})
 		return
 	}
@@ -76,9 +77,9 @@ func RelayMidjourneyImage(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
-		c.JSON(resp.StatusCode, gin.H{
-			"error": string(responseBody),
+		status, message := i18n.PublicError(c, resp.StatusCode, "")
+		c.JSON(status, gin.H{
+			"error": message,
 		})
 		return
 	}
@@ -142,6 +143,7 @@ func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
 }
 
 func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjourneyTask dto.MidjourneyDto) {
+	originTask = service.PublicMidjourneyTask(c, originTask)
 	midjourneyTask.MjId = originTask.MjId
 	midjourneyTask.Progress = originTask.Progress
 	midjourneyTask.PromptEn = originTask.PromptEn
@@ -233,6 +235,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, mjResp, err)
 	if err != nil {
+		mjResp.Response.HTTPStatus = mjResp.StatusCode
 		return &mjResp.Response
 	}
 	midjResponse := &mjResp.Response
@@ -297,6 +300,11 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
+	if !accepted {
+		status, failure := service.PublicMidjourneyFailure(c, mjResp.StatusCode, midjResponse.Code)
+		c.JSON(status, failure)
+		return nil
+	}
 	c.Writer.WriteHeader(mjResp.StatusCode)
 	respBody, err := common.Marshal(midjResponse)
 	if err != nil {
@@ -330,9 +338,15 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	fullRequestURL := fmt.Sprintf("%s%s", channel.GetBaseURL(), requestURL)
 	midjResponseWithStatus, _, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
 	if err != nil {
+		midjResponseWithStatus.Response.HTTPStatus = midjResponseWithStatus.StatusCode
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
+	if midjResponseWithStatus.StatusCode != http.StatusOK || midjResponse.Code != 1 {
+		status, failure := service.PublicMidjourneyFailure(c, midjResponseWithStatus.StatusCode, midjResponse.Code)
+		c.JSON(status, failure)
+		return nil
+	}
 	c.Writer.WriteHeader(midjResponseWithStatus.StatusCode)
 	respBody, err := common.Marshal(midjResponse)
 	if err != nil {
@@ -554,6 +568,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, midjResponseWithStatus, err)
 	if err != nil {
+		midjResponseWithStatus.Response.HTTPStatus = midjResponseWithStatus.StatusCode
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
@@ -677,6 +692,11 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
 
+	if !accepted {
+		status, failure := service.PublicMidjourneyFailure(c, midjResponseWithStatus.StatusCode, midjResponse.Code)
+		c.JSON(status, failure)
+		return nil
+	}
 	if midjResponse.Code == 22 { //22-排队中，说明任务已存在
 		//修改返回值
 		newBody := strings.Replace(string(responseBody), `"code":22`, `"code":1`, -1)

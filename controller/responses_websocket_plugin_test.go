@@ -145,7 +145,7 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 	stopped := readResponsesWSTestEvent(t, client)
 	assert.Equal(t, "error", stopped["type"])
 	assert.Equal(t, float64(http.StatusBadRequest), stopped["status"])
-	assert.Equal(t, "resp_2", stopped["response_id"])
+	assert.NotContains(t, stopped, "response_id")
 	assert.Equal(t, "response_rejected", stopped["error"].(map[string]any)["code"])
 
 	// The connection still serves the next create.

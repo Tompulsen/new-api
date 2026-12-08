@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -31,8 +32,8 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	if err := common.Unmarshal(body, &chatResp); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := chatResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if embedded := service.EmbeddedUpstreamError(body); embedded != nil {
+		return nil, embedded
 	}
 
 	info.ObserveResponseModel(chatResp.Model)
@@ -103,7 +104,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 	failResponsesStream := func(err error) bool {
-		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
+		apiErr := types.NewError(err, types.ErrorCodeBadResponse)
+		_, public := i18n.PublicOpenAIError(c, apiErr.StatusCode, string(apiErr.GetErrorCode()))
+		failureResults, handled := state.FailResponsesStream("server_error", public.Message, "")
 		if !handled {
 			return false
 		}
@@ -126,20 +129,15 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		var errorResp dto.OpenAITextResponse
-		if err := common.UnmarshalJsonStr(data, &errorResp); err == nil {
-			if oaiError := errorResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-				if failResponsesStream(fmt.Errorf("%s", oaiError.Message)) {
-					// The client got response.failed, so the request is never
-					// retried; the recorded error keeps the stream failed.
-					upstreamFailure = types.WithOpenAIError(*oaiError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-					sr.Stop(upstreamFailure)
-					return
-				}
-				streamErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
-				stopStream(sr, streamErr)
+		if embedded := service.EmbeddedUpstreamError(common.StringToByteSlice(data)); embedded != nil {
+			if failResponsesStream(embedded) {
+				upstreamFailure = types.NewError(embedded, embedded.GetErrorCode(), types.ErrOptionWithSkipRetry())
+				sr.Stop(upstreamFailure)
 				return
 			}
+			streamErr = embedded
+			stopStream(sr, streamErr)
+			return
 		}
 
 		var chunk dto.ChatCompletionsStreamResponse
@@ -191,6 +189,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		// The stream failed before any output reached the client, which
 		// already received response.failed: the request is not charged.
 		return nil, upstreamFailure
+	}
+	if upstreamFailure != nil {
+		service.RecordRelayErrorLog(c, info.GetChannelID(), upstreamFailure, info)
 	}
 	if noUpstreamUsage {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())

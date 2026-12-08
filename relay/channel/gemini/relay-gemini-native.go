@@ -28,6 +28,9 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	}
 
 	logger.LogDebug(c, "Gemini native response body: %s", responseBody)
+	if embedded := service.EmbeddedUpstreamError(responseBody); embedded != nil {
+		return nil, embedded
+	}
 
 	// 解析为 Gemini 原生响应格式
 	var geminiResponse dto.GeminiChatResponse
@@ -63,6 +66,9 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 
 	logger.LogDebug(c, "Gemini native embedding response body: %s", responseBody)
+	if embedded := service.EmbeddedUpstreamError(responseBody); embedded != nil {
+		return nil, embedded
+	}
 
 	var metadata *dto.GeminiEmbeddingUsageMetadata
 	if info.IsGeminiBatchEmbedding {
@@ -98,7 +104,7 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	helper.SetEventStreamHeaders(c)
 
 	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		err := helper.StringData(c, data)
+		err := helper.StringData(c, string(service.PublicRelayEvent(c, "", common.StringToByteSlice(data))))
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))
 			return false

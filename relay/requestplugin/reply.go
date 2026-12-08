@@ -983,11 +983,8 @@ func (w *replyWriter) targetPlugin(instance string) string {
 
 // replyErrorBody is an error as the client's format writes it.
 func replyErrorBody(c *gin.Context, format types.RelayFormat, apiErr *types.NewAPIError) gin.H {
-	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
-		return gin.H{"type": "error", "error": apiErr.ToClaudeError(upstreamURLs...)}
-	}
-	return gin.H{"error": apiErr.ToOpenAIError(upstreamURLs...)}
+	_, body := i18n.PublicRelayErrorBody(c, format, apiErr.StatusCode, string(apiErr.GetErrorCode()))
+	return body
 }
 
 // events reads the whole events of the buffer.

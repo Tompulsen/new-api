@@ -229,7 +229,8 @@ func normalizeLegacyRejectReason(values map[string]json.RawMessage) bool {
 // formatLogOtherJSON applies the role projection while keeping untouched JSON
 // values as RawMessage. This preserves integers larger than JavaScript's safe
 // range instead of round-tripping them through float64.
-func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
+func (log *Log) formatLogOtherJSON(visibility logOtherVisibility) string {
+	value := log.Other
 	if value == "" {
 		return ""
 	}
@@ -244,6 +245,29 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 
 	changed := false
 	if visibility == logOtherVisibilityUser {
+		// Failed task refunds store the provider's diagnostic in reason.
+		if log.Type == LogTypeRefund && values["reason"] != nil {
+			values["reason"] = json.RawMessage(`"Task failed"`)
+			changed = true
+		}
+		if raw, ok := values["stream_status"]; ok {
+			var stream struct {
+				Status         string `json:"status,omitempty"`
+				EndReason      string `json:"end_reason,omitempty"`
+				ResponseStatus string `json:"response_status,omitempty"`
+				ErrorCount     int    `json:"error_count,omitempty"`
+			}
+			if err := common.Unmarshal(raw, &stream); err != nil {
+				delete(values, "stream_status")
+				log.UpstreamRequestId = ""
+			} else {
+				if stream.Status != "ok" || stream.ErrorCount > 0 || stream.ResponseStatus == "failed" {
+					log.UpstreamRequestId = ""
+				}
+				values["stream_status"], _ = common.Marshal(stream)
+			}
+			changed = true
+		}
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
 				delete(values, key)

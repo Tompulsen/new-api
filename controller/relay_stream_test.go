@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -286,7 +287,10 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			writeRelayStreamError(c, format, apiError)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
-			require.Contains(t, recorder.Body.String(), "upstream rejected input")
+			_, publicMessage := i18n.PublicError(c, apiError.StatusCode, string(apiError.GetErrorCode()))
+			require.Contains(t, recorder.Body.String(), publicMessage)
+			require.NotContains(t, recorder.Body.String(), "upstream rejected input")
+			require.Contains(t, apiError.Error(), "upstream rejected input")
 			require.NotContains(t, recorder.Body.String(), "provider.example")
 			status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			require.True(t, ok)
@@ -298,6 +302,42 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 				require.Contains(t, recorder.Body.String(), "data: [DONE]")
 			}
 		})
+	}
+}
+
+func TestRelayStreamErrorPreservesOutputAndOperatorDiagnostics(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set(common.RequestIdKey, "local-request-7")
+	raw := []byte(`{"type":"response.done","event_id":"provider-event","response_id":"provider-response","stream_id":"provider-stream","error":null,"response":{"status":"failed","status_details":{"error":{"code":409,"type":"private-type","message":"private detail","metadata":{"cluster":"private cluster"}}},"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"actual text","metadata":"private field"}]},{"type":"image_generation_call","status":"completed","result":"actual-image"},{"type":"function_call","status":"completed","name":"lookup","arguments":"{}","call_id":"call_1","private":"private tool field"}],"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8,"note":"private usage"}}}`)
+	failure := service.UpstreamRelayEventError("", raw)
+	require.NotNil(t, failure)
+	assert.Equal(t, http.StatusBadGateway, failure.StatusCode, "numeric provider business codes do not specify HTTP statuses")
+	assert.Contains(t, failure.UpstreamBody, "provider-event")
+	assert.Contains(t, failure.UpstreamBody, "private cluster")
+	assert.NotContains(t, failure.UpstreamBody, "actual-image")
+	data := service.PublicRelayEvent(c, "", raw)
+	require.Contains(t, string(data), "local-request-7")
+	for _, value := range []string{"provider-event", "provider-response", "provider-stream", "private"} {
+		assert.NotContains(t, string(data), value)
+	}
+	var event struct {
+		Type     string
+		Response struct {
+			Output []map[string]any
+			Usage  map[string]int
+		}
+	}
+	require.NoError(t, common.Unmarshal(data, &event))
+	assert.Equal(t, "response.done", event.Type)
+	require.Len(t, event.Response.Output, 3)
+	assert.Equal(t, []any{map[string]any{"type": "output_text", "text": "actual text"}}, event.Response.Output[0]["content"])
+	assert.Equal(t, "actual-image", event.Response.Output[1]["result"])
+	assert.Equal(t, map[string]any{"type": "function_call", "status": "completed", "name": "lookup", "arguments": "{}", "call_id": "call_1"}, event.Response.Output[2])
+	assert.Equal(t, 8, event.Response.Usage["total_tokens"])
+
+	for _, payload := range []string{`{"error":false,"data":"kept"}`, `{"error":null,"data":"kept"}`, `{"error":[],"data":"kept"}`, `{"error":"","data":"kept"}`} {
+		assert.Equal(t, payload, string(service.PublicRelayEvent(c, "", []byte(payload))))
 	}
 }
 

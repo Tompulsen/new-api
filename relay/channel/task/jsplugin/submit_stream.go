@@ -1,10 +1,12 @@
 package jsplugin
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +15,10 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // submitEventStream is how one SSE submission is read: client, when set, is
@@ -62,6 +67,7 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 	var state any
 	var data []string
 	var eventName, lastID string
+	var frameStatus int
 	var frame strings.Builder
 	relayed, completed := false, false
 	var readErr error
@@ -90,6 +96,10 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			field, value, _ := strings.Cut(line, ":")
 			value, _ = strings.CutPrefix(value, " ")
 			switch field {
+			case "":
+				if status, ok := strings.CutPrefix(value, "HTTP_STATUS/"); ok {
+					frameStatus, _ = strconv.Atoi(status)
+				}
 			case "data":
 				data = append(data, value)
 			case "event":
@@ -103,10 +113,29 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 		}
 		frameBytes = 0
 		if stream.client != nil {
-			relaySubmitEvent(stream.client, frame.String())
+			out := frame.String()
+			if len(data) > 0 || eventName == "error" {
+				raw := []byte(strings.Join(data, "\n"))
+				// DashScope reports its per-event status in an SSE comment.
+				if eventName == "error" && frameStatus >= 400 && frameStatus <= 599 && gjson.ParseBytes(raw).IsObject() {
+					if classified, err := sjson.SetBytes(raw, "status_code", frameStatus); err == nil {
+						raw = classified
+					}
+				}
+				public := service.PublicRelayEvent(stream.client, eventName, raw)
+				if !bytes.Equal(public, raw) {
+					out = "data: " + string(public) + "\n\n"
+					switch eventName {
+					case "error", "response.failed", "image_generation.partial_failed", "response.done", "response.completed":
+						out = "event: " + eventName + "\n" + out
+					}
+				}
+			}
+			relaySubmitEvent(stream.client, out)
 			frame.Reset()
 			relayed = true
 		}
+		frameStatus = 0
 		if len(data) == 0 {
 			eventName = ""
 			continue

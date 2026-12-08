@@ -1,5 +1,27 @@
 package i18n
 
+// The protocol module exposes fixed English messages, also used as web translation keys.
+var publicErrorMessageIDs = map[string]string{
+	"Service temporarily unavailable.":                 "relay.public.unavailable",
+	"The request was blocked by the content policy.":   "relay.public.content_policy",
+	"Model not found.":                                 "relay.public.model_not_found",
+	"Insufficient account quota.":                      "relay.public.quota",
+	"Request denied.":                                  "relay.public.denied",
+	"Invalid API key.":                                 "relay.public.api_key",
+	"Please specify a model.":                          "relay.public.model_required",
+	"This token cannot access the model.":              "relay.public.model_access",
+	"Invalid request. Check the parameters.":           "relay.public.invalid_request",
+	"Authentication failed.":                           "relay.public.authentication",
+	"Resource not found.":                              "relay.public.not_found",
+	"The request is too large.":                        "relay.public.too_large",
+	"Request parameters could not be validated.":       "relay.public.validation",
+	"Too many requests. Please try again later.":       "relay.public.rate_limit",
+	"Internal service error.":                          "relay.public.internal",
+	"The wait timed out. Check the task result later.": "relay.public.task_timeout",
+	"The response timed out.":                          "relay.public.timeout",
+	"The request could not be completed.":              "relay.public.incomplete",
+}
+
 // Message keys of i18n/locales/*.yaml, for text the backend translates itself:
 // errors returned to AI clients, emails and notifications. Web console messages
 // are not listed here; the web console translates them (see common.Message).

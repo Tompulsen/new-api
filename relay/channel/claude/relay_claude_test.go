@@ -502,3 +502,19 @@ func TestClaudeResponsePassesInputTransformationsThrough(t *testing.T) {
 	require.Nil(t, HandleStreamResponseData(c, info, &ClaudeResponseInfo{Usage: &dto.Usage{}}, event))
 	assert.Contains(t, w.Body.String(), "data: "+event+"\n")
 }
+
+func TestUntypedClaudeErrorNeverReachesTheWriter(t *testing.T) {
+	body := `{"type":"error","error":{"status_code":529,"code":"E90017","message":"private routing details"}}`
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	for _, err := range []*types.NewAPIError{
+		HandleClaudeResponseData(c, nil, nil, nil, []byte(body)),
+		HandleStreamResponseData(c, nil, nil, body),
+	} {
+		require.NotNil(t, err)
+		assert.Equal(t, 529, err.StatusCode)
+		assert.Contains(t, err.Error(), "private routing details")
+	}
+	assert.False(t, c.Writer.Written())
+}

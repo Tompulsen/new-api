@@ -583,7 +583,7 @@ func TokenAuth() func(c *gin.Context) {
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
 			} else {
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
-					common.TranslateMessage(c, i18n.MsgTokenInvalid))
+					common.TranslateMessage(c, i18n.MsgTokenInvalid), i18n.MsgTokenInvalid)
 			}
 			return
 		}

@@ -696,17 +696,17 @@ func TestCVideoSubmissionFailureEvidence(t *testing.T) {
 	})
 	require.NoError(t, db.Create(&model.User{Id: 1, Username: "video-test"}).Error)
 	for _, tc := range []struct {
-		code, source, decision, wireData string
-		failure                          dto.TaskSubmitFailure
-		local                            bool
+		code, source, decision string
+		failure                dto.TaskSubmitFailure
+		local                  bool
 	}{
-		{"video_reference_upload_failed", "transport", "attempt_budget_exhausted", `{"stage":"reference_upload","reason":"timeout","generation_submitted":false}`,
+		{"video_reference_upload_failed", "transport", "attempt_budget_exhausted",
 			dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "timeout", GenerationSubmitted: common.GetPointer(false)}, true},
-		{"fail_to_fetch_task", "upstream", "non_retryable_error", `{"stage":"generation_submit","reason":"upstream_http","upstream_status":502}`,
+		{"fail_to_fetch_task", "upstream", "non_retryable_error",
 			dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "upstream_http", UpstreamStatus: http.StatusBadGateway}, false},
-		{"do_request_failed", "unknown", "non_retryable_error", `{"stage":"generation_submit","reason":"unconfirmed"}`,
+		{"do_request_failed", "unknown", "non_retryable_error",
 			dto.TaskSubmitFailure{Stage: "generation_submit", Reason: "unconfirmed"}, false},
-		{"video_reference_upload_failed", "local", "request_failed", "", dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "cancelled", GenerationSubmitted: common.GetPointer(false)}, true},
+		{"video_reference_upload_failed", "local", "request_failed", dto.TaskSubmitFailure{Stage: "reference_upload", Reason: "cancelled", GenerationSubmitted: common.GetPointer(false)}, true},
 	} {
 		t.Run(tc.failure.Reason, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
@@ -731,7 +731,7 @@ func TestCVideoSubmissionFailureEvidence(t *testing.T) {
 				assert.Equal(t, "request_cancelled", taskErr.Code)
 			} else {
 				require.Equal(t, http.StatusBadGateway, recorder.Code)
-				assert.JSONEq(t, fmt.Sprintf(`{"code":%q,"message":"Video request failed","data":%s}`, tc.code, tc.wireData), recorder.Body.String())
+				assert.JSONEq(t, `{"code":"request_failed","message":"Service temporarily unavailable.","data":null}`, recorder.Body.String())
 			}
 			var logs []model.Log
 			require.NoError(t, db.Where("request_id = ?", tc.failure.Reason).Find(&logs).Error)

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
@@ -16,22 +18,15 @@ func SystemPerformanceCheck() gin.HandlerFunc {
 		// 仅检查 Relay 接口 (/v1, /v1beta 等)
 		// 这里简单判断路径前缀，可以根据实际路由调整
 		path := c.Request.URL.Path
-		if strings.HasPrefix(path, "/v1/messages") {
-			if err := checkSystemPerformance(); err != nil {
-				c.JSON(err.StatusCode, gin.H{
-					"error": err.ToClaudeError(),
-				})
-				c.Abort()
-				return
+		if err := checkSystemPerformance(); err != nil {
+			format := types.RelayFormatOpenAI
+			if strings.HasPrefix(path, "/v1/messages") {
+				format = types.RelayFormatClaude
 			}
-		} else {
-			if err := checkSystemPerformance(); err != nil {
-				c.JSON(err.StatusCode, gin.H{
-					"error": err.ToOpenAIError(),
-				})
-				c.Abort()
-				return
-			}
+			logger.LogError(c, common.LocalLogPreview(err.Error()))
+			c.JSON(i18n.PublicRelayErrorBody(c, format, err.StatusCode, string(err.GetErrorCode())))
+			c.Abort()
+			return
 		}
 		c.Next()
 	}

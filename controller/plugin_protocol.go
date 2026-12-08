@@ -184,14 +184,14 @@ func serveTaskPluginProtocol(
 	)
 	if !pluginruntime.SupportsHostProtocol(pinned.Protocol) {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=bridge_rejected generation=%d plugin=%q reason=unsupported_protocol", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusNotImplemented, "task_protocol_not_available", "Task protocol bridge is not available")
+		respondPluginProtocolError(c, http.StatusNotImplemented, "task_protocol_not_available")
 		return
 	}
 	requestValue, exists := c.Get(pluginruntime.ContextKeyProtocolRequest)
 	protocolRequest, ok := requestValue.(pluginruntime.ProtocolRequestContext)
 	if !exists || !ok || protocolRequest.Protocol != pinned.Protocol {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=bridge_rejected generation=%d plugin=%q reason=invalid_protocol_context", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	if definition, known := pluginruntime.HostProtocol(pinned.Protocol); known && len(definition.DefinedModes()) > 0 && pinned.Plugin != nil {
@@ -213,7 +213,7 @@ func serveTaskPluginProtocol(
 		}
 		if missing {
 			logger.LogError(c, common.LogText("pinned task plugin does not support the requested protocol form"))
-			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 			return
 		}
 	}
@@ -234,11 +234,11 @@ func serveTaskPluginProtocol(
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errPluginProtocolObservationLimitExceeded) {
 			logger.LogDebug(c, "task_plugin subsystem=protocol event=admission_rejected generation=%d plugin=%q reason=observation_limit", generation, pluginKey)
-			respondPluginProtocolError(c, http.StatusTooManyRequests, "rate_limit_exceeded", "Too many active task observations")
+			respondPluginProtocolError(c, http.StatusTooManyRequests, "rate_limit_exceeded")
 			return
 		}
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=admission_rejected generation=%d plugin=%q reason=invalid_identity", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusUnauthorized, "authentication_error", "Authentication failed")
+		respondPluginProtocolError(c, http.StatusUnauthorized, "authentication_error")
 		return
 	}
 	defer release()
@@ -300,7 +300,7 @@ func serveTaskPluginProtocol(
 		err := relayInfoErr
 		logger.LogError(c, common.LogText("build task protocol relay info failed: %s", err.Error()))
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=bridge_failed generation=%d plugin=%q stage=relay_info reason=invalid_context", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	if submissionStage == "origin_task" && taskErr != nil {
@@ -334,7 +334,7 @@ func serveTaskPluginProtocol(
 		outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=submission_failed generation=%d plugin=%q reason=invalid_durable_outcome", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	logger.LogDebug(
@@ -420,7 +420,7 @@ func streamTaskPluginProtocol(
 	created, err := machine.CreatedEvent()
 	if err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=observation_failed generation=%d plugin=%q mode=stream stage=created_event reason=state_machine_error", generation, pluginKey)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	helper.SetEventStreamHeaders(c)
@@ -511,7 +511,7 @@ func streamTaskPluginProtocol(
 				loadElapsed.Milliseconds(),
 			)
 		}
-		view, viewErr := service.BuildTaskPluginView(task)
+		view, viewErr := service.BuildTaskPluginViewForRequest(c, task)
 		if viewErr != nil {
 			logger.LogError(c, common.LogText("build task protocol view failed: %s", viewErr.Error()))
 			writeTaskPluginProtocolFailure(c, machine, lastStatus)
@@ -962,7 +962,7 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol retrieve lookup failed"))
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=retrieve_failed reason=lookup_error public_task_id=%q", taskID)
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	if !exists || task == nil {
@@ -1090,7 +1090,7 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 
 func writeTaskPluginResponseNotFound(c *gin.Context, responseID, reason string) {
 	logger.LogDebug(c, "task_plugin subsystem=protocol event=retrieve_not_found reason=%s response_id=%q", reason, responseID)
-	respondPluginProtocolError(c, http.StatusNotFound, "not_found", "No response found with id '"+responseID+"'.")
+	respondPluginProtocolError(c, http.StatusNotFound, "not_found")
 }
 
 func writeTaskPluginProtocolHeartbeat(c *gin.Context) error {
@@ -1135,7 +1135,7 @@ func writeTaskPluginProtocolFailureResponse(
 		response, err := machine.FinalResponse(nil, taskStatus)
 		if err != nil {
 			logger.LogError(c, common.LogText("task protocol terminal failure response failed: %s", err.Error()))
-			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 			return
 		}
 		c.JSON(http.StatusOK, response)
@@ -1144,7 +1144,7 @@ func writeTaskPluginProtocolFailureResponse(
 	response, err := machine.FailureResponse(taskStatus)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol failure response failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	c.JSON(http.StatusOK, response)
@@ -1158,7 +1158,7 @@ func writeTaskPluginProtocolTimeoutResponse(
 	response, err := machine.TimeoutResponse(lastStatus)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol timeout response failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	c.JSON(http.StatusOK, response)
@@ -1240,40 +1240,20 @@ func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStrea
 }
 
 func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError) {
-	status := http.StatusInternalServerError
-	if taskErr != nil && taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
-		status = taskErr.StatusCode
+	status, code := http.StatusInternalServerError, ""
+	if taskErr != nil {
+		status, code = taskErr.StatusCode, taskErr.Code
 	}
-	if requestplugin.Stopped(taskErr) {
-		// A request plugin's stop keeps its code and message, as on chat
-		// routes.
-		respondPluginProtocolError(c, status, taskErr.Code, common.MessageWithRequestId(taskErr.Message, c.GetString(common.RequestIdKey)))
-		return
-	}
-	switch status {
-	case http.StatusBadRequest:
-		message := "Invalid task protocol request"
-		if taskErr != nil && taskErr.Message != "" && (taskErr.Code == "invalid_request" || strings.HasPrefix(taskErr.Code, "invalid_request")) {
-			message = taskErr.Message
-		}
-		respondPluginProtocolError(c, status, "invalid_request_error", message)
-	case http.StatusUnauthorized:
-		respondPluginProtocolError(c, status, "authentication_error", "Authentication failed")
-	case http.StatusForbidden:
-		respondPluginProtocolError(c, status, "permission_denied", "Task protocol request was denied")
-	case http.StatusTooManyRequests:
-		respondPluginProtocolError(c, status, "rate_limit_exceeded", "Too many requests")
-	default:
-		respondPluginProtocolError(c, status, "task_protocol_error", "Task protocol request failed")
-	}
+	respondPluginProtocolError(c, status, code)
 }
 
-func respondPluginProtocolError(c *gin.Context, status int, code, message string) {
-	c.JSON(status, gin.H{
+func respondPluginProtocolError(c *gin.Context, status int, code string) {
+	public := publicTaskError(c, status, code)
+	c.JSON(public.StatusCode, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": public.Message,
 			"type":    "new_api_error",
-			"code":    code,
+			"code":    public.Code,
 		},
 	})
 }

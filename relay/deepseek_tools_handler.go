@@ -111,6 +111,13 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
+	if len(responseBody) > 0 && !ojson.ValidBytes(responseBody) {
+		return types.NewOpenAIError(errors.New("invalid search JSON response"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
+	if apiErr := service.EmbeddedUpstreamError(responseBody); apiErr != nil {
+		service.ResetStatusCode(apiErr, statusCodeMappingStr)
+		return apiErr
+	}
 	service.IOCopyBytesGracefully(c, httpResp, responseBody)
 
 	// DeepSeek bills a successful request only when it returns something: a

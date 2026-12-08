@@ -258,7 +258,7 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	recorder = httptest.NewRecorder()
 	router.ServeHTTP(recorder, scoped)
 	assert.Equal(t, http.StatusUnsupportedMediaType, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "this route requires a JSON body")
+	assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
 }
 
 func TestPrepareTaskPluginRouteModelScope(t *testing.T) {
@@ -884,7 +884,7 @@ func TestTaskPluginEndpointUsesOneCanonicalModelForDuplicateJSONKeys(t *testing.
 	}
 }
 
-func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
+func TestRequestBodyFailuresReturnPublicMessages(t *testing.T) {
 	require.NoError(t, appI18n.Init())
 	require.NotNil(t, jsplugin.DefaultRegistry.Generation(), "the built-in plugins keep a routing generation, as in production")
 	_, err := jsplugin.DefaultRegistry.Register(genericTaskPluginSource, jsplugin.Options{})
@@ -918,14 +918,14 @@ func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
 			path:    "/v1/responses",
 			body:    strings.NewReader(oversized),
 			status:  http.StatusRequestEntityTooLarge,
-			message: "Invalid request: request body exceeds 1 MB: request body too large",
+			message: "The request is too large.",
 		},
 		{
 			name:    "body cut off on a plugin protocol path",
 			path:    "/v1/responses",
 			body:    io.MultiReader(strings.NewReader(`{"model":"gpt-x","input":"`), iotest.ErrReader(io.ErrUnexpectedEOF)),
 			status:  http.StatusBadRequest,
-			message: "Invalid request: unexpected EOF",
+			message: "The request could not be completed.",
 		},
 		{
 			// The endpoint check lets this path through and the distributor reads the body again.
@@ -933,35 +933,35 @@ func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
 			path:    "/v1/video/generations",
 			body:    strings.NewReader(oversized),
 			status:  http.StatusRequestEntityTooLarge,
-			message: "Invalid request: request body exceeds 1 MB: request body too large",
+			message: "The request is too large.",
 		},
 		{
 			name:    "oversized Midjourney body",
 			path:    "/mj/submit/imagine",
 			body:    strings.NewReader(oversized),
 			status:  http.StatusRequestEntityTooLarge,
-			message: "Invalid request: request body exceeds 1 MB: request body too large",
+			message: "The request is too large.",
 		},
 		{
 			name:    "oversized task plugin submission",
 			path:    "/v1/tasks/generic-entry-test",
 			body:    strings.NewReader(oversized),
 			status:  http.StatusRequestEntityTooLarge,
-			message: "request body exceeds 1 MB: request body too large",
+			message: "The request is too large.",
 		},
 		{
 			name:    "oversized plugin route body",
 			path:    "/vendor/jobs",
 			body:    strings.NewReader(oversized),
 			status:  http.StatusRequestEntityTooLarge,
-			message: "request body exceeds 1 MB: request body too large",
+			message: "The request is too large.",
 		},
 		{
 			name:    "invalid JSON on an ordinary path",
 			path:    "/v1/chat/completions",
 			body:    strings.NewReader(`{"model":"gpt-x",`),
 			status:  http.StatusBadRequest,
-			message: "Invalid request: invalid JSON request body",
+			message: "Invalid request. Check the parameters.",
 		},
 	}
 	for _, testCase := range tests {
@@ -1083,7 +1083,7 @@ func TestPrepareTaskPluginEndpointRejectsModelDriftBeforeDistribution(t *testing
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	errObj, _ := payload["error"].(map[string]any)
 	require.NotNil(t, errObj)
-	assert.Contains(t, fmt.Sprint(errObj["message"]), `model "outside-model" is not served by this plugin`)
+	assert.Equal(t, "The request could not be completed.", errObj["message"])
 }
 
 func TestPrepareTaskPluginEndpointAcceptsRegisteredVideoMultipartBody(t *testing.T) {
@@ -1476,7 +1476,7 @@ export const native = {error: function(ctx, error) {
 	assert.JSONEq(t, `{
 	  "path": "/vendor/failure",
 	  "code": "server_error",
-	  "message": "Task request failed",
+	  "message": "Service temporarily unavailable.",
 	  "status": 502,
 	  "retryable": true,
 	  "keys": ["code", "httpStatus", "message", "requestId", "retryable"]
@@ -1509,7 +1509,7 @@ func TestTaskPluginErrorFallbackIsSanitized(t *testing.T) {
 			abortWithOpenAiMessage(c, http.StatusBadGateway, "https://user:password@upstream.invalid?token=secret")
 
 			assert.Equal(t, http.StatusBadGateway, recorder.Code)
-			assert.JSONEq(t, `{"code":"server_error","message":"Task request failed (request id: fallback-req)","data":null}`, recorder.Body.String())
+			assert.JSONEq(t, `{"code":"server_error","message":"Service temporarily unavailable. (request id: fallback-req)","data":null}`, recorder.Body.String())
 			assert.NotContains(t, recorder.Body.String(), "upstream.invalid")
 			assert.NotContains(t, recorder.Body.String(), "renderer secret")
 			assert.NotContains(t, recorder.Body.String(), "password")
@@ -1569,7 +1569,7 @@ func TestSunoFetchEmptyIDsReturnsSuccessfulEmptyArray(t *testing.T) {
 	assert.JSONEq(t, `{"code":"success","message":"","data":[]}`, recorder.Body.String())
 }
 
-func TestPrepareTaskPluginRouteSurfacesDecodeHookMessage(t *testing.T) {
+func TestPrepareTaskPluginRouteRedactsDecodeHookMessage(t *testing.T) {
 	plugin := compileTaskRoutePlugin(t, `
 export const meta = {
   apiVersion: 1, key: "route-decode-detail-test", name: "Decode", version: "1.0.0",
@@ -1597,10 +1597,10 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "model is required", body.Message)
+	assert.Equal(t, "Invalid request. Check the parameters.", body.Message)
 }
 
-func TestPrepareTaskPluginRouteNativeErrorReceivesHookMessage(t *testing.T) {
+func TestPrepareTaskPluginRouteNativeErrorReceivesPublicMessage(t *testing.T) {
 	plugin := compileTaskRoutePlugin(t, `
 export const meta = {
   apiVersion: 1, key: "route-error-detail-test", name: "Error", version: "1.0.0",
@@ -1633,7 +1633,7 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	router.ServeHTTP(recorder, request)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.JSONEq(t, `{"code":"invalid_request","message":"model is required","requestId":"native-error-req"}`, recorder.Body.String())
+	assert.JSONEq(t, `{"code":"invalid_request","message":"Invalid request. Check the parameters.","requestId":"native-error-req"}`, recorder.Body.String())
 }
 
 func TestPrepareTaskPluginRouteRejectsNonObjectResultWithFixedMessage(t *testing.T) {
@@ -1664,10 +1664,10 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "plugin returned an invalid route result", body.Message)
+	assert.Equal(t, "Invalid request. Check the parameters.", body.Message)
 }
 
-func TestPrepareTaskPluginRouteSurfacesRequestDecodeDetail(t *testing.T) {
+func TestPrepareTaskPluginRouteRedactsRequestDecodeDetail(t *testing.T) {
 	plugin := compileTaskRoutePlugin(t, `
 export const meta = {
   apiVersion: 1, key: "route-decode-body-test", name: "Decode", version: "1.0.0",
@@ -1695,18 +1695,18 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Contains(t, body.Message, "conflicting Content-Type")
+	assert.Equal(t, "Invalid request. Check the parameters.", body.Message)
 }
 
 func TestSanitizedTaskPluginErrorIgnoresDetailOn5xx(t *testing.T) {
-	got := sanitizedTaskPluginError(http.StatusInternalServerError, "database secret")
+	got := sanitizedTaskPluginError(nil, http.StatusInternalServerError, "database secret")
 	assert.Equal(t, "server_error", got.Code)
-	assert.Equal(t, "Task request failed", got.Message)
+	assert.Equal(t, "Internal service error.", got.Message)
 	assert.Equal(t, http.StatusInternalServerError, got.HTTPStatus)
 
-	got = sanitizedTaskPluginError(http.StatusBadGateway, "https://user:password@upstream.invalid")
+	got = sanitizedTaskPluginError(nil, http.StatusBadGateway, "https://user:password@upstream.invalid")
 	assert.Equal(t, "server_error", got.Code)
-	assert.Equal(t, "Task request failed", got.Message)
+	assert.Equal(t, "Service temporarily unavailable.", got.Message)
 }
 
 func TestTaskPluginErrorFallbackMessageIncludesRequestID(t *testing.T) {
@@ -1727,11 +1727,11 @@ func TestTaskPluginErrorFallbackMessageIncludesRequestID(t *testing.T) {
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "model is required (request id: req-fallback-1)", body.Message)
+	assert.Equal(t, "Invalid request. Check the parameters. (request id: req-fallback-1)", body.Message)
 	assert.True(t, strings.HasSuffix(body.Message, "(request id: req-fallback-1)"))
 }
 
-func TestPrepareTaskPluginEndpointSurfacesDecodeHookMessage(t *testing.T) {
+func TestPrepareTaskPluginEndpointRedactsDecodeHookMessage(t *testing.T) {
 	const key = "endpoint-decode-detail-test"
 	_, err := jsplugin.DefaultRegistry.Register(taskProtocolPluginSource(
 		key,
@@ -1754,8 +1754,8 @@ func TestPrepareTaskPluginEndpointSurfacesDecodeHookMessage(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "model is required")
-	assert.NotContains(t, recorder.Body.String(), "Invalid task protocol request")
+	assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
+	assert.NotContains(t, recorder.Body.String(), "model is required")
 }
 
 func TestPinTaskPluginEndpointRejectsUnsupportedRequestForms(t *testing.T) {
@@ -1829,7 +1829,8 @@ func TestPinTaskPluginEndpointRejectsUnsupportedRequestForms(t *testing.T) {
 			errObj, ok := payload["error"].(map[string]any)
 			require.True(t, ok)
 			message, _ := errObj["message"].(string)
-			assert.Contains(t, message, testCase.message)
+			assert.Equal(t, "The request could not be completed.", message)
+			assert.NotContains(t, message, testCase.message)
 			assert.False(t, reachedPrepare)
 			assert.False(t, quotaConsumed)
 			var count int64
@@ -1861,7 +1862,7 @@ func TestPinTaskPluginEndpointMalformedStreamStillFailsInPrepare(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "stream must be a boolean")
+	assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
 	assert.False(t, reachedNext)
 }
 
@@ -2088,7 +2089,8 @@ func TestPrepareTaskPluginEndpointFiltersEachSharedCandidate(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 			if tc.wantError != "" {
 				assert.Equal(t, http.StatusBadRequest, recorder.Code)
-				assert.Contains(t, recorder.Body.String(), tc.wantError)
+				assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
+				assert.NotContains(t, recorder.Body.String(), tc.wantError)
 				assert.Empty(t, gotKeys)
 			} else {
 				assert.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
@@ -2413,7 +2415,8 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 							assert.Equal(t, status, recorder.Code, recorder.Body.String())
 							assert.Equal(t, status == http.StatusNoContent, reached)
 							if tc.decoderRejects && status == http.StatusBadRequest {
-								assert.Contains(t, recorder.Body.String(), "plugin rejected this request")
+								assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
+								assert.NotContains(t, recorder.Body.String(), "plugin rejected this request")
 							}
 						})
 					}
@@ -2503,9 +2506,9 @@ func TestPrepareTaskPluginRouteDecodesEverySharedSubmitCandidate(t *testing.T) {
 		{name: "route models scope each candidate", path: "/probe/v1/jobs/video", body: `{"model":"alpha-only"}`, status: http.StatusAccepted,
 			want: `{"plugin":"share-alpha","candidates":["share-alpha"],"model":"alpha-only","request":{"by":"share-alpha","params":{"kind":"video"}}}`},
 		{name: "every candidate rejects", path: "/probe/v1/jobs/video", body: `{"model":"other-model"}`, status: http.StatusBadRequest,
-			want: `{"code":"invalid_request","message":"share-alpha: model \"other-model\" is not served by this plugin; share-beta: model \"other-model\" is not allowed on this route","data":null}`},
+			want: `{"code":"invalid_request","message":"Invalid request. Check the parameters.","data":null}`},
 		{name: "the key address keeps one plugin", path: "/share-beta/probe/v1/jobs/video", body: `{"model":"probe-model","reject":"share-beta"}`, status: http.StatusBadRequest,
-			want: `{"code":"invalid_request","message":"share-beta rejects this job","data":null}`},
+			want: `{"code":"invalid_request","message":"Invalid request. Check the parameters.","data":null}`},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			recorder := performSharedRouteRequest(router, http.MethodPost, testCase.path, testCase.body)
@@ -2558,13 +2561,13 @@ func TestPrepareTaskPluginRouteMatchesChannelAliases(t *testing.T) {
 		{name: "case variant on a shared path", path: "/probe/v1/shared", model: "Shared-Model", status: http.StatusAccepted,
 			want: result{Plugin: "alias-a", Candidates: []string{"alias-a", "alias-b"}, Model: "shared-model"}},
 		{name: "alias of a model outside the route models", path: "/probe/v1/scoped", model: "outside-alias", status: http.StatusBadRequest,
-			want: result{Message: `model "outside-alias" is not allowed on this route`}},
+			want: result{Message: "Invalid request. Check the parameters."}},
 		{name: "declared model outside the route models", path: "/probe/v1/scoped", model: "other-model", status: http.StatusBadRequest,
-			want: result{Message: `model "other-model" is not allowed on this route`}},
+			want: result{Message: "Invalid request. Check the parameters."}},
 		{name: "alias of another plugin's model", path: "/probe/v1/single", model: "shared-alias", status: http.StatusBadRequest,
-			want: result{Message: `model "shared-alias" is not served by this plugin`}},
+			want: result{Message: "Invalid request. Check the parameters."}},
 		{name: "case variant of another plugin's model", path: "/probe/v1/single", model: "Shared-Model", status: http.StatusBadRequest,
-			want: result{Message: `model "Shared-Model" is not served by this plugin`}},
+			want: result{Message: "Invalid request. Check the parameters."}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			recorder := performSharedRouteRequest(router, http.MethodPost, testCase.path, fmt.Sprintf(`{"model":%q}`, testCase.model))
@@ -2633,7 +2636,7 @@ func TestPrepareTaskPluginRouteReadsQueryStringTaskID(t *testing.T) {
 	}
 	missing := performSharedRouteRequest(router, http.MethodGet, "/probe/v1/query/job", "")
 	assert.Equal(t, http.StatusBadRequest, missing.Code)
-	assert.Contains(t, missing.Body.String(), "task_id is required")
+	assert.Contains(t, missing.Body.String(), "Invalid request. Check the parameters.")
 	unknown := performSharedRouteRequest(router, http.MethodGet, "/probe/v1/query/job?task_id=task_unknown", "")
 	assert.Equal(t, http.StatusNotFound, unknown.Code)
 }

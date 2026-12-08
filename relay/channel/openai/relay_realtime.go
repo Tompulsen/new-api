@@ -170,6 +170,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
+				service.RecordUpstreamRelayEvent(c, info, realtimeEvent.Type, message)
 				// quota is what a response.done was charged.
 				quota := 0
 				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
@@ -244,7 +245,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						responseUsage = realtimeEvent.Response.Usage
 					}
 					plugins.ServerEvent(realtimeEvent.Type, message, responseUsage, quota)
-				} else if err = writeClient(message); err != nil {
+				} else if err = writeClient(service.PublicRelayEvent(c, realtimeEvent.Type, message)); err != nil {
 					errChan <- fmt.Errorf("error writing to client: %v", err)
 					return
 				}

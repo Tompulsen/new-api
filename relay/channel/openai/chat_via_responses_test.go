@@ -90,6 +90,34 @@ func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	)
 }
 
+func TestResponsesFailureAfterTextPreservesOutputAndUsage(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	const event = `{"type":"response.done","response":{"status":"failed","status_details":{"error":{"status_code":529,"code":"E90017","message":"private diagnostic"}},"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`
+	body := "data: " + `{"type":"response.output_text.delta","delta":"delivered"}` + "\n\ndata: " + event + "\n\n"
+	c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+	c.Request.Header.Set("Accept-Language", "en")
+	usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 5, usage.TotalTokens)
+	result := recorder.Body.String()
+	assert.Contains(t, result, `"content":"delivered"`)
+	assert.Contains(t, result, `data: {"error":{"message":"Service temporarily unavailable.`)
+	assert.Contains(t, result, "responses-test")
+	assert.NotContains(t, result, "private diagnostic")
+	assert.NotContains(t, result, "E90017")
+	assert.Contains(t, result, "data: [DONE]")
+
+	c, recorder, resp, info = newResponsesChatTestContext(t, "data: "+event+"\n\n", false)
+	_, err = OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+	require.NotNil(t, err)
+	assert.Equal(t, 529, err.StatusCode)
+	assert.Contains(t, err.Error(), "private diagnostic")
+	assert.Empty(t, recorder.Body.String())
+}
+
 func TestOaiResponsesToChatStreamHandlerConvertsClaudeSSETerminalsAndUsage(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)

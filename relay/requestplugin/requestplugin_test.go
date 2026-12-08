@@ -1120,9 +1120,9 @@ func TestReplyStopsNonStreamAnswers(t *testing.T) {
 		{"id":"policy","name":"Policy","plugin":"rp-reply","enabled":true,"global":true,"config":{"stop":"forbidden","message":"Not allowed"}},
 		{"id":"plain","name":"Plain","plugin":"rp-reply","enabled":true,"global":true,"config":{"stop":"blocked"}}
 	]`)
-	for _, test := range []struct{ content, message, instance string }{
-		{"a forbidden answer", "Not allowed (code: reply.blocked) (request id: req-1)", "policy"},
-		{"a blocked answer", "Response stopped by policy (code: reply.blocked) (request id: req-1)", "plain"},
+	for _, test := range []struct{ content, instance string }{
+		{"a forbidden answer", "policy"},
+		{"a blocked answer", "plain"},
 	} {
 		c, recorder := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
 		info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
@@ -1132,7 +1132,7 @@ func TestReplyStopsNonStreamAnswers(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, recorder.Code)
 		assert.Equal(t, "response_rejected", gjson.Get(recorder.Body.String(), "error.code").Str)
-		assert.Equal(t, test.message, gjson.Get(recorder.Body.String(), "error.message").Str)
+		assert.Equal(t, "Request denied. (request id: req-1)", gjson.Get(recorder.Body.String(), "error.message").Str)
 		assert.NotContains(t, recorder.Body.String(), test.content)
 		assert.Equal(t, strconv.Itoa(recorder.Body.Len()), recorder.Header().Get("Content-Length"))
 		assert.Equal(t, "stop", stepOf(t, info.RequestPluginSteps, test.instance, StageReply).Action)
@@ -1172,7 +1172,7 @@ func TestReplyFailures(t *testing.T) {
 	writeAnswer(c, chatAnswer("alpha beta"))
 	finish()
 	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
-	assert.Equal(t, "request_plugin_failed", gjson.Get(recorder.Body.String(), "error.code").Str)
+	assert.Equal(t, "request_failed", gjson.Get(recorder.Body.String(), "error.code").Str)
 	assert.NotContains(t, recorder.Body.String(), "secret reply detail")
 	assert.Equal(t, "fail", stepOf(t, info.RequestPluginSteps, "broken", StageReply).Action)
 	last := info.RequestPluginRecord[len(info.RequestPluginRecord)-1]
@@ -1405,7 +1405,7 @@ func TestReplyStopsStreams(t *testing.T) {
 	require.Len(t, data, 3)
 	assert.Equal(t, "A harmless opening that is long enough to be checked. ", gjson.Get(data[0], "choices.0.delta.content").Str)
 	assert.Equal(t, "response_rejected", gjson.Get(data[1], "error.code").Str)
-	assert.Equal(t, "Response stopped by policy (code: reply.blocked) (request id: req-1)", gjson.Get(data[1], "error.message").Str)
+	assert.Equal(t, "Request denied. (request id: req-1)", gjson.Get(data[1], "error.message").Str)
 	assert.Equal(t, "[DONE]", data[2])
 	assert.NotContains(t, body, "forbidden")
 	assert.Equal(t, &relaycommon.RequestPluginRejected{Code: "reply.blocked"}, info.RequestPluginRecord[0].Rejected)

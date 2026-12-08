@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
@@ -84,16 +86,84 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 	return claudeErr
 }
 
+// EmbeddedUpstreamError detects a top-level JSON error in a nominally successful
+// response before it is written or billed. Nested fields may be generated content.
+func EmbeddedUpstreamError(body []byte) *types.NewAPIError {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return nil
+	}
+	detail := ojson.GetBytesNoCopy(body, "error")
+	err := EmbeddedUpstreamErrorFields(detail, ojson.GetBytesNoCopy(body, "status_code"), ojson.GetBytesNoCopy(body, "status"))
+	if err != nil {
+		err.UpstreamBody = string(body)
+	}
+	return err
+}
+
+// HasEmbeddedError recognizes a provider's explicit error while allowing
+// protocols that use false, zero or an empty list to mark a successful reply.
+func HasEmbeddedError(detail ojson.Result) bool {
+	switch detail.Type {
+	case ojson.JSON:
+		return detail.IsObject() || detail.Get("0").Exists()
+	case ojson.True:
+		return true
+	case ojson.Number:
+		return detail.Num != 0
+	case ojson.String:
+		return detail.Str != ""
+	default:
+		return false
+	}
+}
+
+// EmbeddedUpstreamErrorFields accepts the same top-level fields from a buffered
+// or disk-backed response, without loading successful result data into memory.
+func EmbeddedUpstreamErrorFields(detail, statusCode, responseStatus ojson.Result) *types.NewAPIError {
+	if !HasEmbeddedError(detail) {
+		return nil
+	}
+	var upstream types.OpenAIError
+	if detail.IsObject() {
+		_ = common.UnmarshalJsonStr(detail.Raw, &upstream)
+	} else {
+		upstream.Message = detail.Str
+	}
+	if upstream.Message == "" {
+		upstream.Message = detail.Raw
+	}
+	return types.WithOpenAIError(upstream, EmbeddedErrorStatus(detail, statusCode, responseStatus))
+}
+
+// EmbeddedErrorStatus reads explicit HTTP statuses, including Google's error
+// envelope. Other providers' numeric business codes are not HTTP statuses.
+func EmbeddedErrorStatus(detail, statusCode, responseStatus ojson.Result) int {
+	for _, field := range []ojson.Result{statusCode, responseStatus, detail.Get("status_code"), detail.Get("status")} {
+		if n, err := strconv.Atoi(field.String()); err == nil && n >= 400 && n <= 599 {
+			return n
+		}
+	}
+	switch detail.Get("status").Str {
+	case "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED":
+		if n := detail.Get("code"); n.Type == ojson.Number && n.Num >= 400 && n.Num <= 599 && n.Num == math.Trunc(n.Num) {
+			return int(n.Num)
+		}
+	}
+	return http.StatusBadGateway
+}
+
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
+	defer CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return
 	}
-	CloseResponseBodyGracefully(resp)
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
+	defer func() { newApiErr.UpstreamBody = responseBodyText }()
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)
 	buildErrWithBody := func(message string) error {
 		if message == "" {

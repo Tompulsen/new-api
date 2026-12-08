@@ -5,6 +5,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -23,13 +24,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		Message:    message,
 		StatusCode: statusCode,
 	}) {
-		c.JSON(statusCode, gin.H{
-			"error": gin.H{
-				"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
-				"type":    "new_api_error",
-				"code":    codeStr,
-			},
-		})
+		c.JSON(i18n.PublicRelayErrorBody(c, types.RelayFormatOpenAI, statusCode, codeStr))
 	}
 	c.Abort()
 	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
@@ -45,8 +40,9 @@ func invalidRequestStatus(err error) int {
 }
 
 func abortWithMidjourneyMessage(c *gin.Context, statusCode int, code int, description string) {
+	statusCode, message := i18n.PublicError(c, statusCode, "")
 	c.JSON(statusCode, gin.H{
-		"description": description,
+		"description": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
 		"type":        "new_api_error",
 		"code":        code,
 	})

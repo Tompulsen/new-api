@@ -31,8 +31,8 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if embedded := service.UpstreamRelayEventError("", responseBody); embedded != nil {
+		return nil, embedded
 	}
 
 	info.ObserveResponseModel(responsesResponse.Model)
@@ -89,7 +89,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		service.RecordUpstreamRelayEvent(c, info, streamResponse.Type, common.StringToByteSlice(data))
+		public := service.PublicRelayEvent(c, streamResponse.Type, common.StringToByteSlice(data))
+		if projectedType := ojson.GetBytesNoCopy(public, "type").Str; projectedType != "" {
+			streamResponse.Type = projectedType
+		}
+		if err := helper.ResponseChunkData(c, streamResponse, string(public)); err != nil {
 			sr.Stop(err)
 			return
 		}

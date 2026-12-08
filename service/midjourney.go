@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -294,6 +295,42 @@ func ConvertSimpleChangeParams(content string) *dto.MidjourneyRequest {
 	}
 	changeParams.Index = index
 	return changeParams
+}
+
+// PublicMidjourneyFailure projects vendor-defined errors to the documented MJ
+// codes used by clients. The stored description and properties stay private.
+func PublicMidjourneyFailure(c *gin.Context, status, code int) (int, dto.MidjourneyResponse) {
+	publicCode, classification := constant.MjErrorUnknown, ""
+	switch code {
+	case 23, 30:
+		publicCode = code
+		if status == http.StatusOK || status == 0 {
+			status = http.StatusTooManyRequests
+		}
+	case 24:
+		publicCode, classification = code, "prompt_blocked"
+		if status == http.StatusOK || status == 0 {
+			status = http.StatusBadRequest
+		}
+	case constant.MjRequestError:
+		publicCode = code
+	}
+	status, message := i18n.PublicError(c, status, classification)
+	return status, dto.MidjourneyResponse{Code: publicCode, Description: message}
+}
+
+func PublicMidjourneyTask(c *gin.Context, task *model.Midjourney) *model.Midjourney {
+	if task.Status != "FAILURE" && task.FailReason == "" && (task.Code == 0 || task.Code == 1 || task.Code == 21 || task.Code == 22) {
+		return task
+	}
+	status, failure := PublicMidjourneyFailure(c, 0, task.Code)
+	public := *task
+	public.Code = failure.Code
+	public.FailReason = fmt.Sprintf("status_code=%d, %s", status, failure.Description)
+	public.Description = failure.Description
+	public.Properties, public.Buttons, public.ImageUrl, public.VideoUrl, public.VideoUrls = "", "", "", "", ""
+	public.State, public.PromptEn = "", ""
+	return &public
 }
 
 // RecordMidjourneyPolicyResponse distinguishes accepted tasks from errors inside

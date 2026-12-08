@@ -99,6 +99,8 @@ type NewAPIError struct {
 	errorCode      ErrorCode
 	StatusCode     int
 	Metadata       json.RawMessage
+	// UpstreamBody is available only to operator diagnostics. It must never be sent to clients.
+	UpstreamBody string `json:"-"`
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.

@@ -1,11 +1,14 @@
 package relay
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -102,12 +105,9 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		return newAPIError
 	}
 
-	if contentType := httpResp.Header.Get("Content-Type"); contentType != "" {
-		c.Writer.Header().Set("Content-Type", contentType)
-	}
-	c.Writer.WriteHeader(httpResp.StatusCode)
-	if _, err := io.Copy(c.Writer, httpResp.Body); err != nil {
-		return types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
+	if apiErr := writeAlphaSearchResponse(c, httpResp); apiErr != nil {
+		service.ResetStatusCode(apiErr, statusCodeMappingStr)
+		return apiErr
 	}
 
 	// Upstream alpha search returns no usage; bill one web_search_preview call.
@@ -115,6 +115,57 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 
 	usage := &dto.Usage{}
 	service.PostTextConsumeQuota(c, info, usage, nil)
+	return nil
+}
+
+// Standalone search returns one JSON response. Spool large replies so that a late
+// error member can be caught before sending results, without a response size cap.
+func writeAlphaSearchResponse(c *gin.Context, resp *http.Response) *types.NewAPIError {
+	const memoryWindow = 1 << 20
+	prefix, err := io.ReadAll(io.LimitReader(resp.Body, memoryWindow+1))
+	if err != nil {
+		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}
+	var source io.ReaderAt = bytes.NewReader(prefix)
+	size := int64(len(prefix))
+	if len(prefix) > memoryWindow {
+		path, file, err := common.CreateDiskCacheFile(common.DiskCacheTypeFile)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeReadResponseBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		defer os.Remove(path)
+		defer file.Close()
+		size, err = io.Copy(file, io.MultiReader(bytes.NewReader(prefix), resp.Body))
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeReadResponseBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		source = file
+	}
+	if size > 0 {
+		valid, err := ojson.ValidReader(io.NewSectionReader(source, 0, size))
+		if err != nil || !valid {
+			return types.NewOpenAIError(errors.New("invalid search JSON response"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		}
+		fields, err := ojson.GetManyReaderAt(source, size, "error", "status_code", "status")
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeReadResponseBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		if apiErr := service.EmbeddedUpstreamErrorFields(fields[0], fields[1], fields[2]); apiErr != nil {
+			if size <= memoryWindow {
+				apiErr.UpstreamBody = string(prefix)
+			} else {
+				apiErr.UpstreamBody = fields[0].Raw
+			}
+			return apiErr
+		}
+	}
+	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		c.Writer.Header().Set("Content-Type", contentType)
+	}
+	c.Writer.WriteHeader(resp.StatusCode)
+	if _, err = io.Copy(c.Writer, io.NewSectionReader(source, 0, size)); err != nil {
+		return types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
+	}
 	return nil
 }
 

@@ -942,7 +942,7 @@ func TestServeTaskPluginProtocolRejectsUnsupportedProtocolBeforeSubmission(t *te
 
 	assert.False(t, submitted)
 	assert.Equal(t, http.StatusNotImplemented, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), `"code":"task_protocol_not_available"`)
+	assert.Contains(t, recorder.Body.String(), `"message":"Service temporarily unavailable."`)
 }
 
 func TestServeTaskPluginProtocolRejectsObservationAdmissionBeforeSubmission(t *testing.T) {
@@ -972,7 +972,7 @@ func TestServeTaskPluginProtocolRejectsObservationAdmissionBeforeSubmission(t *t
 
 			assert.False(t, submitted)
 			assert.Equal(t, http.StatusTooManyRequests, recorder.Code)
-			assert.Contains(t, recorder.Body.String(), `"code":"rate_limit_exceeded"`)
+			assert.Contains(t, recorder.Body.String(), `"message":"Too many requests. Please try again later."`)
 			assert.NotEqual(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 		})
 	}
@@ -1144,7 +1144,7 @@ func TestRetrieveTaskPluginResponseHidesDiscardedResult(t *testing.T) {
 	retrieveTaskPluginResponse(c, deps)
 
 	assert.Equal(t, http.StatusNotFound, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), `"not_found"`)
+	assert.Contains(t, recorder.Body.String(), `"message":"Resource not found."`)
 }
 
 func TestRetrieveTaskPluginResponseSuccessRendersFinal(t *testing.T) {
@@ -1385,13 +1385,14 @@ func TestRetrieveTaskPluginResponseNotFound(t *testing.T) {
 			retrieveTaskPluginResponse(c, deps)
 
 			assert.Equal(t, http.StatusNotFound, recorder.Code)
-			assert.Contains(t, recorder.Body.String(), `"code":"not_found"`)
-			assert.Contains(t, recorder.Body.String(), "No response found with id '"+testCase.responseID+"'.")
+			assert.Contains(t, recorder.Body.String(), `"code":"request_failed"`)
+			assert.Contains(t, recorder.Body.String(), "Resource not found.")
+			assert.NotContains(t, recorder.Body.String(), testCase.responseID)
 		})
 	}
 }
 
-func TestRespondPluginProtocolSubmissionErrorPassesValidationMessage(t *testing.T) {
+func TestRespondPluginProtocolSubmissionErrorProjectsValidationMessage(t *testing.T) {
 	pinned := compilePluginProtocolTestEndpoint(t, "protocol-validation-detail", `
 		export const protocols = {openai_responses: {
 			renderEvents: function() { return {events: [], done: false}; },
@@ -1412,8 +1413,8 @@ func TestRespondPluginProtocolSubmissionErrorPassesValidationMessage(t *testing.
 	serveTaskPluginProtocol(c, pinned, deps)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), `"message":"model is required"`)
-	assert.Contains(t, recorder.Body.String(), `"code":"invalid_request_error"`)
+	assert.Contains(t, recorder.Body.String(), `"message":"Invalid request. Check the parameters."`)
+	assert.Contains(t, recorder.Body.String(), `"code":"invalid_request"`)
 	assert.NotContains(t, recorder.Body.String(), "Invalid task protocol request")
 }
 
@@ -1438,7 +1439,7 @@ func TestRespondPluginProtocolSubmissionErrorKeepsGenericNonValidation400(t *tes
 	serveTaskPluginProtocol(c, pinned, deps)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "Invalid task protocol request")
+	assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
 	assert.NotContains(t, recorder.Body.String(), "task_origin_not_exist")
 }
 
@@ -1751,8 +1752,8 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 		wantMessage string
 	}{
 		{"success", model.TaskStatusSuccess, http.StatusOK, "", ""},
-		{"failure", model.TaskStatusFailure, http.StatusBadRequest, "image_generation_failed", "DataInspectionFailed"},
-		{"timeout", "", http.StatusGatewayTimeout, "task_timeout", "still running"},
+		{"failure", model.TaskStatusFailure, http.StatusBadGateway, "request_failed", "Service temporarily unavailable."},
+		{"timeout", "", http.StatusGatewayTimeout, "task_timeout", "The wait timed out. Check the task result later."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := imageProtocolTestEndpoint(t)
@@ -1791,12 +1792,14 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 			assert.Equal(t, tc.wantCode, errorBody["code"])
 			assert.Contains(t, errorBody["message"], tc.wantMessage)
 			assert.NotContains(t, errorBody["message"], "private.example.com")
+			if tc.wantCode == "task_timeout" {
+				assert.Equal(t, "/v1/tasks/task_image", recorder.Header().Get("Location"))
+			}
 		})
 	}
 }
 
-// Submission failures use the OpenAI error envelope and surface a DashScope
-// {code, message} failure body as a readable vendor message.
+// The OpenAI error envelope never carries the upstream failure body.
 func TestServeTaskPluginImageProtocolSubmissionErrorUsesOpenAIEnvelope(t *testing.T) {
 	pinned := imageProtocolTestEndpoint(t)
 	c, recorder := newImageProtocolTestContext("")
@@ -1809,9 +1812,9 @@ func TestServeTaskPluginImageProtocolSubmissionErrorUsesOpenAIEnvelope(t *testin
 	var response map[string]any
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	errorBody := response["error"].(map[string]any)
-	assert.Equal(t, "InvalidParameter", errorBody["code"])
+	assert.Equal(t, "request_failed", errorBody["code"])
 	assert.Equal(t, "invalid_request_error", errorBody["type"])
-	assert.Contains(t, errorBody["message"], "n must be 1")
+	assert.Equal(t, "The request could not be completed.", errorBody["message"])
 	assert.NotContains(t, errorBody["message"], "request_id")
 }
 

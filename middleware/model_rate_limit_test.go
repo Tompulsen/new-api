@@ -107,16 +107,15 @@ func TestModelMemoryRateLimitReservesConcurrentSuccessAdmission(t *testing.T) {
 }
 
 // The memory limiter answers like the Redis limiter: an OpenAI error body
-// naming the limit that was reached, not an empty 429.
+// with a safe retry message and the local request ID.
 func TestModelMemoryRateLimitRejectionsReturnOpenAIError(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	for _, tc := range []struct {
 		name                     string
 		totalLimit, successLimit int
-		messageKey               string
 	}{
-		{name: "total", totalLimit: 1, messageKey: i18n.MsgRateLimitTotalReached},
-		{name: "success", successLimit: 1, messageKey: i18n.MsgRateLimitReached},
+		{name: "total", totalLimit: 1},
+		{name: "success", successLimit: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			subject := strconv.Itoa(7200000 + int(modelRateLimitTestUsers.Add(1)))
@@ -130,11 +129,12 @@ func TestModelMemoryRateLimitRejectionsReturnOpenAIError(t *testing.T) {
 
 			resp := performRateLimitRequest(router, "/", "127.0.0.1:1000")
 			assert.Equal(t, http.StatusTooManyRequests, resp.Code)
-			message := i18n.Translate("", tc.messageKey, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": 1})
+			_, message := i18n.PublicError(nil, http.StatusTooManyRequests, "")
 			want, err := common.Marshal(gin.H{"error": gin.H{
 				"message": common.MessageWithRequestId(message, "req-limited"),
 				"type":    "new_api_error",
-				"code":    "",
+				"code":    "request_failed",
+				"param":   "",
 			}})
 			require.NoError(t, err)
 			assert.JSONEq(t, string(want), resp.Body.String())

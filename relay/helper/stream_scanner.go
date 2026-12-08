@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -284,6 +285,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
+		var errorEvent string
 		for scanner.Scan() {
 			// 检查是否需要停止
 			select {
@@ -298,6 +300,19 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
+			if data == "" {
+				errorEvent = ""
+				continue
+			}
+			if name, ok := strings.CutPrefix(data, "event:"); ok {
+				switch name = strings.TrimSpace(name); name {
+				case "error", "upstream_error", "response.error", "response.failed", "image_generation.partial_failed":
+					errorEvent = name
+				default:
+					errorEvent = ""
+				}
+				continue
+			}
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
 			if !hasDataPrefix && data != "[DONE]" {
@@ -307,6 +322,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
+				// Some providers signal failure only in the SSE event line. Carry
+				// its type to the protocol handlers that consume data payloads.
+				if errorEvent != "" && ojson.Get(data, "type").Str != errorEvent {
+					if ojson.Parse(data).IsObject() && ojson.Valid(data) {
+						data, _ = ojson.Set(data, "type", errorEvent)
+					} else {
+						encoded, _ := common.Marshal(gin.H{"type": errorEvent, "error": data})
+						data = string(encoded)
+					}
+				}
 				info.SetFirstResponseTime()
 				info.ReceivedResponseCount++
 

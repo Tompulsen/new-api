@@ -36,11 +36,11 @@ func TestTaskLogDTOSeparatesUserAdminAndRootDetails(t *testing.T) {
 		},
 	}
 
-	userView := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)[0]
+	userView := tasksToDto(nil, []*model.Task{task}, false, common.RoleCommonUser)[0]
 	assert.Nil(t, userView.AdminInfo)
 	assert.Nil(t, userView.RootInfo)
 
-	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser)[0]
+	adminView := tasksToDto(nil, []*model.Task{task}, false, common.RoleAdminUser)[0]
 	require.NotNil(t, adminView.AdminInfo)
 	require.NotNil(t, adminView.AdminInfo.TaskPlugin)
 	assert.Equal(t, "document-parser", adminView.AdminInfo.TaskPlugin.Key)
@@ -53,7 +53,7 @@ func TestTaskLogDTOSeparatesUserAdminAndRootDetails(t *testing.T) {
 	assert.Equal(t, "/v1/documents", adminView.AdminInfo.RequestPath)
 	assert.Nil(t, adminView.RootInfo)
 
-	rootView := tasksToDto([]*model.Task{task}, false, common.RoleRootUser)[0]
+	rootView := tasksToDto(nil, []*model.Task{task}, false, common.RoleRootUser)[0]
 	require.NotNil(t, rootView.AdminInfo)
 	require.NotNil(t, rootView.RootInfo)
 	require.NotNil(t, rootView.RootInfo.TaskPlugin)
@@ -79,7 +79,7 @@ func TestTaskLogDTODoesNotInventHistoricalPluginProvenance(t *testing.T) {
 		Platform: "document-parser",
 	}
 
-	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser)[0]
+	adminView := tasksToDto(nil, []*model.Task{task}, false, common.RoleAdminUser)[0]
 
 	assert.Nil(t, adminView.AdminInfo)
 	assert.Nil(t, adminView.RootInfo)
@@ -94,7 +94,7 @@ func TestTaskLogDTOReplacesLegacyVideoURLWithAvailabilityFlag(t *testing.T) {
 		FailReason: "https://private-upstream.invalid/video.mp4?signature=secret",
 	}
 
-	view := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)[0]
+	view := tasksToDto(nil, []*model.Task{task}, false, common.RoleCommonUser)[0]
 	assert.True(t, view.LegacyVideoAvailable)
 	assert.Empty(t, view.ResultURL)
 	assert.Empty(t, view.FailReason)
@@ -105,16 +105,23 @@ func TestTaskLogDTOReplacesLegacyVideoURLWithAvailabilityFlag(t *testing.T) {
 	assert.Contains(t, string(encoded), "legacy_video_available")
 }
 
-func TestTaskLogDTOKeepsFailureReasonAndDoesNotMarkPluginTaskLegacy(t *testing.T) {
+func TestTaskLogDTORedactsUserFailureAndDoesNotMarkPluginTaskLegacy(t *testing.T) {
 	failed := &model.Task{
 		TaskID:     "task_failed",
 		Platform:   "jimeng",
 		Action:     constant.TaskActionTextToVideo,
 		Status:     model.TaskStatusFailure,
 		FailReason: "provider rejected the request",
+		Data:       []byte(`{"error":{"status_code":529,"message":"provider secret"}}`),
 	}
-	failedView := tasksToDto([]*model.Task{failed}, false, common.RoleCommonUser)[0]
-	assert.Equal(t, "provider rejected the request", failedView.FailReason)
+	failedView := tasksToDto(nil, []*model.Task{failed}, false, common.RoleCommonUser)[0]
+	assert.Regexp(t, `^status_code=529, .+`, failedView.FailReason)
+	assert.NotContains(t, failedView.FailReason, "provider")
+	assert.Empty(t, failedView.Data)
+	assert.Empty(t, failedView.ResultURL)
+	adminView := tasksToDto(nil, []*model.Task{failed}, false, common.RoleAdminUser)[0]
+	assert.Equal(t, failed.FailReason, adminView.FailReason)
+	assert.Equal(t, failed.Data, adminView.Data)
 	assert.False(t, failedView.LegacyVideoAvailable)
 
 	pluginTask := &model.Task{
@@ -130,7 +137,7 @@ func TestTaskLogDTOKeepsFailureReasonAndDoesNotMarkPluginTaskLegacy(t *testing.T
 			},
 		},
 	}
-	pluginView := tasksToDto([]*model.Task{pluginTask}, false, common.RoleCommonUser)[0]
+	pluginView := tasksToDto(nil, []*model.Task{pluginTask}, false, common.RoleCommonUser)[0]
 	assert.False(t, pluginView.LegacyVideoAvailable)
 	assert.Empty(t, pluginView.ResultURL)
 	assert.Empty(t, pluginView.FailReason)

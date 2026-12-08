@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,8 +29,10 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		return nil
 	}
 
-	if !forceFormat && !thinkToContent {
-		return helper.StringData(c, data)
+	raw := common.StringToByteSlice(data)
+	public := service.PublicRelayEvent(c, "", raw)
+	if !forceFormat && !thinkToContent || !bytes.Equal(public, raw) {
+		return helper.StringData(c, string(public))
 	}
 
 	var lastStreamResponse dto.ChatCompletionsStreamResponse
@@ -126,6 +129,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var streamFunctionCallNames []string
 
 	handleData := func(data string, sr *helper.StreamResult) {
+		service.RecordUpstreamRelayEvent(c, info, "", common.StringToByteSlice(data))
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
@@ -382,8 +386,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if embedded := service.EmbeddedUpstreamError(responseBody); embedded != nil {
+		return nil, embedded
 	}
 	if isSub2APIServiceNotice(info, responseBody) {
 		return nil, sub2APIServiceNoticeError(c)

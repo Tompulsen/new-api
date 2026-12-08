@@ -32,7 +32,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	requestValue, exists := c.Get(pluginruntime.ContextKeyProtocolRequest)
 	protocolRequest, ok := requestValue.(pluginruntime.ProtocolRequestContext)
 	if !exists || !ok || protocolRequest.Protocol != pinned.Protocol || pinned.Plugin == nil {
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	clientRequest := c.Request
@@ -86,7 +86,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	}
 	if relayInfoErr != nil {
 		logger.LogError(c, common.LogText("build task protocol relay info failed: %s", relayInfoErr.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	if taskErr != nil {
@@ -95,7 +95,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	}
 	if outcome == nil || outcome.Task == nil || outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	task := outcome.Task
@@ -117,6 +117,9 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 		if taskErr = waitTaskPluginImageTask(c, task, deps); taskErr != nil {
 			if c.Request.Context().Err() == nil {
+				if taskErr.Code == "task_timeout" {
+					c.Header("Location", "/v1/tasks/"+task.TaskID)
+				}
 				respondTaskPluginImageError(c, taskErr)
 			}
 			return
@@ -128,28 +131,29 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 			reason = "image generation failed"
 		}
 		// The fail reason comes from the upstream, so mask the channel address in it.
-		taskErr = service.TaskErrorWrapper(errors.New(reason), "image_generation_failed", http.StatusBadRequest, common.UpstreamAddresses(c)...)
+		status, code := service.TaskFailureClassification(task)
+		taskErr = service.TaskErrorWrapper(errors.New(reason), code, status, common.UpstreamAddresses(c)...)
 		taskErr.LocalError = true
 		respondTaskPluginImageError(c, taskErr)
 		return
 	}
-	view, err := service.BuildTaskPluginView(task)
+	view, err := service.BuildTaskPluginViewForRequest(c, task)
 	if err != nil {
 		logger.LogError(c, common.LogText("build task protocol view failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	viewValue, err := taskPluginProtocolJSONValue(view)
 	if err != nil {
 		logger.LogError(c, common.LogText("encode task protocol view failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	renderContext := protocolRequest.JSValue()
 	if len(task.PrivateData.PluginState) > 0 {
 		var state any
 		if err := common.Unmarshal(task.PrivateData.PluginState, &state); err != nil {
-			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+			respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 			return
 		}
 		renderContext["state"] = state
@@ -157,14 +161,14 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	payload, err := pinned.Plugin.Engine.CallPathWithAdmissionTimeout(c.Request.Context(), deps.admissionTimeout, "protocols", []string{pinned.Protocol, "render"}, renderContext, viewValue)
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol image render hook failed: %s", err.Error()))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	response, ok := payload.(map[string]any)
 	data, hasData := response["data"].([]any)
 	if !ok || !hasData {
 		logger.LogError(c, common.LogText("task protocol image render hook must return an object with a data array"))
-		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error")
 		return
 	}
 	if _, present := response["created"]; !present {
@@ -257,33 +261,17 @@ func taskPluginImageResponseFormat(request pluginruntime.ProtocolRequestContext)
 }
 
 // respondTaskPluginImageError writes an OpenAI error envelope for the Images
-// API. DashScope failure bodies arrive as JSON {code, message}; their message
-// is surfaced so a client sees the vendor reason instead of raw JSON.
+// API. A provider error body stays in the internal diagnostic.
 func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
-	status := http.StatusInternalServerError
-	if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
-		status = taskErr.StatusCode
-	}
-	code := taskErr.Code
-	message := taskErr.Message
-	var upstream struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if common.UnmarshalJsonStr(message, &upstream) == nil && strings.TrimSpace(upstream.Message) != "" {
-		message = upstream.Message
-		if strings.TrimSpace(upstream.Code) != "" {
-			code = upstream.Code
-		}
-	}
+	public := publicTaskError(c, taskErr.StatusCode, taskErr.Code)
 	errorType := "new_api_error"
-	if status < http.StatusInternalServerError {
+	if public.StatusCode < http.StatusInternalServerError {
 		errorType = "invalid_request_error"
 	}
-	c.JSON(status, gin.H{"error": gin.H{
-		"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
+	c.JSON(public.StatusCode, gin.H{"error": gin.H{
+		"message": public.Message,
 		"type":    errorType,
-		"code":    code,
+		"code":    public.Code,
 	}})
 }

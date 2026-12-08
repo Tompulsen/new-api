@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+
 	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1447,9 +1448,11 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 					"metadata":{"url":"https://cdn.example/video.mp4","URL":"https://cdn.example/uppercase.mp4"},
 					"provider_payload":{"task_id":"upstream-task-id","items":[{"enabled":false,"count":0,"value":null}]},
 					"seconds":8,"resolution":"720p","aspect_ratio":"16:9",
-					"reference_images":["https://cdn.example/reference.png"],
-					"error":{"code":"provider_error","message":"provider rejected request","detail":{"retryable":false}}
+					"reference_images":["https://cdn.example/reference.png"]
 				}`),
+			}
+			if tc.status == model.TaskStatusFailure {
+				task.Data = []byte(`{"error":{"status":502,"code":"provider_error","message":"provider rejected request"},"metadata":{"url":"https://private.example/error"}}`)
 			}
 			rendered, err := adaptor.ConvertToOpenAIVideo(task)
 			require.NoError(t, err)
@@ -1468,6 +1471,12 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 			} else {
 				assert.NotContains(t, fields, "completed_at")
 			}
+			if tc.status == model.TaskStatusFailure {
+				assert.Equal(t, map[string]any{"code": "task_failed", "message": "status_code=502, Service temporarily unavailable."}, fields["error"])
+				assert.NotContains(t, fields, "metadata")
+				assert.NotContains(t, fields, "provider_payload")
+				return
+			}
 			assert.Equal(t, "https://cdn.example/video.mp4", fields["url"])
 			assert.Equal(t, map[string]any{
 				"url": "https://cdn.example/video.mp4",
@@ -1481,10 +1490,8 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 			assert.Equal(t, "720p", fields["resolution"])
 			assert.Equal(t, "16:9", fields["aspect_ratio"])
 			assert.Equal(t, []any{"https://cdn.example/reference.png"}, fields["reference_images"])
-			assert.Equal(t, map[string]any{
-				"code": "provider_error", "message": "provider rejected request",
-				"detail": map[string]any{"retryable": false},
-			}, fields["error"])
+			assert.NotContains(t, string(rendered), "provider rejected request")
+			assert.NotContains(t, fields, "error")
 		})
 	}
 }
@@ -1527,7 +1534,8 @@ func TestTaskAdaptorPreservesOpenAIVideoFailureSlotsAndOwnsLifecycle(t *testing.
 	rendered, err := adaptor.ConvertToOpenAIVideo(task)
 
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"provider rejected request","code":"provider_error"}}`, string(rendered))
+	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"status_code=502, Service temporarily unavailable.","code":"task_failed"}}`, string(rendered))
+	assert.NotContains(t, string(rendered), "provider")
 }
 
 func TestTaskAdaptorBoundsNativeUsageBeforeQuotaCalculation(t *testing.T) {
@@ -2601,7 +2609,12 @@ func TestTaskSubmitStreamRelaysToNativeClients(t *testing.T) {
 			adaptor, info, recorder, parsed, taskErr := nativeSubmit(t, body)
 			require.Nil(t, taskErr)
 			assert.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
-			assert.Equal(t, tc.body, recorder.Body.String(), "the client receives the events as the vendor framed them")
+			if strings.Contains(tc.body, `"error":true`) {
+				assert.Contains(t, recorder.Body.String(), `"code":"request_failed"`)
+				assert.NotContains(t, recorder.Body.String(), `"error":true`)
+			} else {
+				assert.Equal(t, tc.body, recorder.Body.String(), "successful events retain the vendor framing")
+			}
 			require.NotNil(t, parsed.Immediate)
 			assert.Equal(t, "SUCCESS", parsed.Immediate.Status)
 			assert.Equal(t, tc.wantTask, parsed.UpstreamTaskID)

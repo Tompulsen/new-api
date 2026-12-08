@@ -597,7 +597,7 @@ func TestBuiltInPluginRoutesAreServedBesideHostRoutes(t *testing.T) {
 	} {
 		recorder := performPluginRequest(outer, request.method, request.path)
 		assert.Equal(t, http.StatusNotFound, recorder.Code, request.method+" "+request.path)
-		assert.Contains(t, recorder.Body.String(), "Invalid URL", request.method+" "+request.path)
+		assert.Contains(t, recorder.Body.String(), "Resource not found.", request.method+" "+request.path)
 	}
 }
 func TestPluginRouteOwnershipCanSwapWithinOneGeneration(t *testing.T) {
@@ -1120,7 +1120,7 @@ func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			response := performPluginRequest(outer, http.MethodGet, path)
 			assert.Equal(t, http.StatusNotFound, response.Code)
-			assert.Contains(t, response.Body.String(), "Invalid URL")
+			assert.Contains(t, response.Body.String(), "Resource not found.")
 			assert.Contains(t, response.Header().Get("Cache-Control"), "no-store")
 			assert.NotContains(t, response.Header().Get("Cache-Control"), "604800")
 		})

@@ -352,7 +352,8 @@ func TestPrepareTaskPluginEndpointRejectsUnknownOriginTask(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 	assert.False(t, reached)
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "origin_task_not_found")
+	assert.Contains(t, recorder.Body.String(), "The request could not be completed.")
+	assert.NotContains(t, recorder.Body.String(), "origin_task_not_found")
 }
 
 func TestDistributeHonorsOriginTaskChannelPin(t *testing.T) {
@@ -446,5 +447,6 @@ func TestDistributePinViolatingIdentityFilterErrors(t *testing.T) {
 	Distribute()(c)
 	assert.True(t, c.IsAborted())
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), string(dto.FilterTaskPluginIdentity))
+	assert.JSONEq(t, `{"error":{"message":"The request could not be completed.","type":"new_api_error","param":"","code":"request_failed"}}`, recorder.Body.String())
+	assert.NotContains(t, recorder.Body.String(), string(dto.FilterTaskPluginIdentity))
 }
