@@ -45,14 +45,14 @@ func TestImportMaintenanceDatabaseAndPreview(t *testing.T) {
 	require.False(t, seed.Migrator().HasTable(&model.User{}), "test database must be empty")
 	require.NoError(t, seed.AutoMigrate(&model.User{}, &model.QXChatIdentity{}, &model.Option{}))
 	t.Cleanup(func() {
-		if model.DB != nil && model.DB != oldDB {
+		if model.DB != nil && model.DB != seed && model.DB != oldDB {
 			connection, _ := model.DB.DB()
 			if connection != nil {
 				_ = connection.Close()
 			}
 		}
 		if dsn != "local" {
-			require.NoError(t, seed.Migrator().DropTable(&model.QXChatIdentity{}, &model.User{}, &model.Option{}))
+			require.NoError(t, seed.Migrator().DropTable(&model.LoginIdentifierReservation{}, &model.QXChatIdentity{}, &model.User{}, &model.Option{}))
 		}
 		connection, _ := seed.DB()
 		if connection != nil {
@@ -66,7 +66,10 @@ func TestImportMaintenanceDatabaseAndPreview(t *testing.T) {
 	t.Setenv("SQL_DSN", dsn)
 	assert.Error(t, model.OpenQXChatImportDB(database+"-wrong", server))
 	assert.Error(t, model.OpenQXChatImportDB(database, server+"-wrong"))
+	require.EqualError(t, model.OpenQXChatImportDB(database, server), "required existing import schema is unavailable")
 	assert.Same(t, seed, model.DB)
+	require.False(t, seed.Migrator().HasTable(&model.LoginIdentifierReservation{}))
+	require.NoError(t, seed.AutoMigrate(&model.LoginIdentifierReservation{}))
 	require.NoError(t, model.OpenQXChatImportDB(database, server))
 	var options int64
 	require.NoError(t, model.DB.Model(&model.Option{}).Count(&options).Error)
@@ -82,6 +85,9 @@ func TestImportMaintenanceDatabaseAndPreview(t *testing.T) {
 	var users int64
 	require.NoError(t, model.DB.Model(&model.User{}).Count(&users).Error)
 	assert.Zero(t, users)
+	var reservations int64
+	require.NoError(t, model.DB.Model(&model.LoginIdentifierReservation{}).Count(&reservations).Error)
+	assert.Zero(t, reservations)
 	rejected, err := processImportRow(context.Background(), "prepare", true, input)
 	require.NoError(t, err)
 	assert.Equal(t, "source_reservation_required", rejected.Code)
@@ -103,6 +109,8 @@ func TestImportMaintenanceDatabaseAndPreview(t *testing.T) {
 	assert.Equal(t, "prepared", inspected.Status)
 	require.NoError(t, model.DB.Model(&model.User{}).Count(&users).Error)
 	assert.EqualValues(t, 1, users)
+	require.NoError(t, model.DB.Model(&model.LoginIdentifierReservation{}).Where("owner_id = ?", prepared.Mapping.NewAPIUserID).Count(&reservations).Error)
+	assert.EqualValues(t, 2, reservations)
 	require.NoError(t, model.DB.Model(&model.Option{}).Count(&options).Error)
 	assert.EqualValues(t, 1, options)
 }

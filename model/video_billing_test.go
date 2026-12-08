@@ -148,7 +148,11 @@ export function parseTaskResult(){return {};}
 					if key == "async-image" {
 						expression = `tier("image", u("image_count") * 0.1)`
 					}
-					for _, price := range []string{expression, `tier("free", 0)`} {
+					prices := []string{expression, `tier("free", 0)`}
+					if key == "c-compatible" {
+						prices = append(prices, `u("resolution") == "4k" ? tier("4k", u("seconds") * 0.3) : tier("base", u("seconds") * 0.1)`)
+					}
+					for _, price := range prices {
 						draft := PricingValues{billing_setting.PluginBillingExprOption: map[string]any{key: price}}
 						require.NoError(t, ValidateModelPricing(name, draft))
 						snapshot, err := GetModelPricingSnapshot([]string{name})
@@ -168,15 +172,17 @@ export function parseTaskResult(){return {};}
 						assert.Equal(t, key, variant.PluginKey)
 						assert.False(t, variant.Stale)
 						assert.True(t, variant.Compatible)
-						if key == "async-image" {
-							assert.Contains(t, variant.UsageSchema, "image_count")
+						switch key {
+						case "sd-compatible":
+							assert.Equal(t, "second", variant.UsageSchema["seconds"].Unit)
+							assert.Equal(t, []string{"480p", "720p", "1080p"}, variant.UsageSchema["resolution"].Enum)
+						case "c-compatible":
+							assert.Equal(t, "second", variant.UsageSchema["seconds"].Unit)
+							assert.Equal(t, "string", variant.UsageSchema["resolution"].Type)
+							assert.Empty(t, variant.UsageSchema["resolution"].Enum)
+						case "async-image":
+							assert.Equal(t, "count", variant.UsageSchema["image_count"].Unit)
 							assert.NotContains(t, variant.UsageSchema, "seconds")
-						} else {
-							assert.Contains(t, variant.UsageSchema, "seconds")
-						}
-						if key == "sd-compatible" {
-							assert.Contains(t, variant.UsageSchema, "resolution")
-						} else {
 							assert.NotContains(t, variant.UsageSchema, "resolution")
 						}
 						issues, err = GetModelPricingIssues(key)

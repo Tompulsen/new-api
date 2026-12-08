@@ -92,7 +92,7 @@ func OpenQXChatImportDB(expectedDatabase, expectedServer string) error {
 	if err != nil || actual.Database != expectedDatabase || actual.Server != expectedServer {
 		return errors.New("connected database or server does not match expected target")
 	}
-	for _, entity := range []any{&User{}, &QXChatIdentity{}} {
+	for _, entity := range []any{&User{}, &QXChatIdentity{}, &LoginIdentifierReservation{}} {
 		statement := &gorm.Statement{DB: db}
 		if err := statement.Parse(entity); err != nil {
 			return errors.New("import schema validation failed")
