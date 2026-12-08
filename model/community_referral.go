@@ -3,8 +3,10 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -36,21 +38,22 @@ type CommunityReferralCode struct {
 
 // The invitee primary key is also the reward receipt's idempotency boundary.
 type CommunityReferral struct {
-	InviteeID     int    `json:"inviteeId" gorm:"primaryKey;autoIncrement:false"`
-	InviterID     int    `json:"inviterId" gorm:"index;not null"`
-	Origin        string `json:"-" gorm:"type:varchar(191);not null"`
-	ConfigVersion int64  `json:"configVersion" gorm:"type:bigint;not null"`
-	InviterPoints int64  `json:"inviterPoints" gorm:"type:bigint;not null"`
-	InviteePoints int64  `json:"inviteePoints" gorm:"type:bigint;not null"`
-	InviterQuota  int64  `json:"-" gorm:"type:bigint;not null"`
-	InviteeQuota  int64  `json:"-" gorm:"type:bigint;not null"`
-	BoundAt       int64  `json:"boundAt" gorm:"type:bigint;not null"`
-	State         string `json:"state" gorm:"type:varchar(24);not null"`
-	TopUpID       int    `json:"-"`
-	CreditedAt    int64  `json:"creditedAt" gorm:"type:bigint;not null"`
-	NextCheckAt   int64  `json:"-" gorm:"type:bigint;index;not null"`
-	Attempts      int    `json:"-"`
-	MinTopUpFen   int64  `json:"-" gorm:"type:bigint;not null;default:0"`
+	InviteeID             int    `json:"inviteeId" gorm:"primaryKey;autoIncrement:false"`
+	InviterID             int    `json:"inviterId" gorm:"index;not null"`
+	Origin                string `json:"-" gorm:"type:varchar(191);not null"`
+	ConfigVersion         int64  `json:"configVersion" gorm:"type:bigint;not null"`
+	InviterPoints         int64  `json:"inviterPoints" gorm:"type:bigint;not null"`
+	InviteePoints         int64  `json:"inviteePoints" gorm:"type:bigint;not null"`
+	InviterQuota          int64  `json:"-" gorm:"type:bigint;not null"`
+	InviteeQuota          int64  `json:"-" gorm:"type:bigint;not null"`
+	BoundAt               int64  `json:"boundAt" gorm:"type:bigint;not null"`
+	State                 string `json:"state" gorm:"type:varchar(24);not null"`
+	TopUpID               int    `json:"-"`
+	CreditedAt            int64  `json:"creditedAt" gorm:"type:bigint;not null"`
+	CreditedQuotaPerPoint int64  `json:"-" gorm:"type:bigint;not null;default:0"`
+	NextCheckAt           int64  `json:"-" gorm:"type:bigint;index;not null"`
+	Attempts              int    `json:"-"`
+	MinTopUpFen           int64  `json:"-" gorm:"type:bigint;not null;default:0"`
 }
 
 func referralMinimumFen(value string) (int64, error) {
@@ -287,6 +290,50 @@ func GetCommunityReferralOverview(origin string, userID, cursor int) (*Community
 	return view, nil
 }
 
+func CommunityReferralIssuedPoints(origin string) (string, error) {
+	if origin == "" {
+		return "", ErrWalletConflict
+	}
+	rows, err := DB.Model(&CommunityReferral{}).
+		Select("config_version, inviter_points, invitee_points, inviter_quota, invitee_quota, credited_quota_per_point").
+		Where("state = ? AND credited_at > 0 AND (origin = ? OR (origin = '' AND config_version = 0))", "credited", origin).Rows()
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var total big.Rat
+	var historicalRate int64
+	for rows.Next() {
+		var version, inviter, invitee, inviterQuota, inviteeQuota, rate int64
+		if err := rows.Scan(&version, &inviter, &invitee, &inviterQuota, &inviteeQuota, &rate); err != nil {
+			return "", err
+		}
+		if version == 0 {
+			inviter, invitee = inviterQuota, inviteeQuota
+			if rate == 0 {
+				// Earlier unified receipts only stored quota. Use the wallet's historical display convention.
+				if historicalRate == 0 {
+					historicalRate, err = UnifiedWalletQuotaPerPoint()
+					if err != nil {
+						return "", err
+					}
+				}
+				rate = historicalRate
+			}
+		} else {
+			rate = 1 // Historical community rules froze both rewards in points.
+		}
+		if version < 0 || rate <= 0 || inviter < 0 || invitee < 0 || inviter > common.MaxWalletQuota || invitee > common.MaxWalletQuota {
+			return "", ErrWalletInvariant
+		}
+		total.Add(&total, big.NewRat(inviter+invitee, rate))
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(strings.TrimRight(total.FloatString(6), "0"), "."), nil
+}
+
 func creditCommunityReferral(inviteeID int) error {
 	if !UnifiedWalletEnabled() {
 		return ErrWalletUnavailable
@@ -338,6 +385,10 @@ func creditCommunityReferral(inviteeID int) error {
 			}
 		}
 		referral.CreditedAt, referral.TopUpID, referral.State = time.Now().Unix(), topup.Id, "credited"
+		if referral.ConfigVersion == 0 {
+			// An unavailable display rate must never prevent a quota credit.
+			referral.CreditedQuotaPerPoint, _ = UnifiedWalletQuotaPerPoint()
+		}
 		if err := tx.Save(&referral).Error; err != nil {
 			return err
 		}

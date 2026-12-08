@@ -381,6 +381,20 @@ func TestCommunityReferralServiceAuthorizationAndConfig(t *testing.T) {
 	assert.Equal(t, float64(5000), config.InviterPoints)
 	assert.Equal(t, float64(2500), config.InviteePoints)
 	assert.Equal(t, 10.29, config.MinTopUpCNY)
+	totalBody := map[string]any{"client_id": communityTestOrigin, "action": "issued-total"}
+	assert.Equal(t, http.StatusUnauthorized, call("wrong", totalBody).Code)
+	totalBody["user_id"] = user.Id
+	assert.Equal(t, http.StatusBadRequest, call(secret, totalBody).Code)
+	delete(totalBody, "user_id")
+	totalBody["cursor"] = 1
+	assert.Equal(t, http.StatusBadRequest, call(secret, totalBody).Code)
+	delete(totalBody, "cursor")
+	totalBody["client_id"] = "https://untrusted.test"
+	assert.Equal(t, http.StatusBadRequest, call(secret, totalBody).Code)
+	totalBody["client_id"] = communityTestOrigin
+	response = call(secret, totalBody)
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"totalPoints":"0"}`, response.Body.String())
 	body = map[string]any{"client_id": communityTestOrigin, "action": "configure", "version": 1, "enabled": true, "inviterPoints": 6000, "inviteePoints": 7000, "user_id": user.Id}
 	assert.Equal(t, http.StatusBadRequest, call(secret, body).Code, "the community cannot edit centralized reward settings")
 	assert.Equal(t, 500000, common.QuotaForInviter)

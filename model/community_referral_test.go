@@ -376,8 +376,50 @@ func TestCommunityReferralZeroRewardsAndFractionalPoints(t *testing.T) {
 			assert.Equal(t, test.inviterPoints, fmt.Sprint(view.Items[0].InviterPoints))
 			assert.Equal(t, test.inviteePoints, fmt.Sprint(view.Items[0].InviteePoints))
 			assert.Equal(t, test.inviterPoints, fmt.Sprint(view.Earned))
+			t.Setenv("UNIFIED_WALLET_QUOTA_PER_CNY", "500000")
+			issued, err := CommunityReferralIssuedPoints(referralTestOrigin)
+			require.NoError(t, err)
+			assert.Equal(t, "0.5", issued, "the actual credit keeps its settlement rate")
 		})
 	}
+}
+
+func TestCommunityReferralIssuedPoints(t *testing.T) {
+	referralDatabase(t)
+	t.Setenv("UNIFIED_WALLET_QUOTA_PER_CNY", "15000")
+	rows := []CommunityReferral{
+		{InviteeID: 1, Origin: referralTestOrigin, State: "credited", CreditedAt: 1, ConfigVersion: 2, InviterPoints: common.MaxWalletQuota, InviteePoints: 10},
+		{InviteeID: 2, State: "credited", CreditedAt: 2, InviterQuota: 1, InviteeQuota: 2, CreditedQuotaPerPoint: 4},
+		{InviteeID: 3, State: "credited", CreditedAt: 3, InviteeQuota: 1},
+		{InviteeID: 4, Origin: "https://another.test", State: "credited", CreditedAt: 4, ConfigVersion: 2, InviterPoints: 900},
+		{InviteeID: 5, State: "pending", CreditedAt: 5, InviterQuota: 50},
+		{InviteeID: 6, State: "credited", CreditedAt: 0, InviterQuota: 60},
+	}
+	require.NoError(t, DB.Create(&rows).Error)
+	total, err := CommunityReferralIssuedPoints(referralTestOrigin)
+	require.NoError(t, err)
+	require.Equal(t, "9007199254741002.083333", total)
+}
+
+func TestCommunityReferralIssuanceSurvivesMissingDisplayRate(t *testing.T) {
+	referralDatabase(t)
+	inviter, code := referralInvitation(t)
+	invitee := referralNewUser(t, code)
+	now := time.Now().Unix()
+	order := TopUp{UserId: invitee.Id, TradeNo: common.GetRandomString(24), Status: common.TopUpStatusSuccess,
+		CreateTime: now, CompleteTime: now, PaymentProvider: PaymentProviderStripe, PaymentCurrency: "CNY",
+		PaymentReference: common.GetRandomString(24), PaymentVerified: true, PaymentPositive: true, PaymentPrincipalFen: 1}
+	require.NoError(t, DB.Create(&order).Error)
+	t.Setenv("UNIFIED_WALLET_QUOTA_PER_CNY", "")
+	require.NoError(t, creditCommunityReferral(invitee.Id))
+	require.Equal(t, 5000, getUserQuotaFromDB(t, inviter.Id))
+	require.Equal(t, 5000, getUserQuotaFromDB(t, invitee.Id))
+	_, err := CommunityReferralIssuedPoints(referralTestOrigin)
+	require.ErrorIs(t, err, ErrWalletUnavailable)
+	t.Setenv("UNIFIED_WALLET_QUOTA_PER_CNY", "5000")
+	total, err := CommunityReferralIssuedPoints(referralTestOrigin)
+	require.NoError(t, err)
+	require.Equal(t, "10000", total)
 }
 
 func TestCommunityReferralLegacyFrozenRewards(t *testing.T) {
@@ -548,19 +590,19 @@ func TestCommunityReferralPaymentEvidence(t *testing.T) {
 }
 
 func TestCommunityReferralSchemaUpgrade(t *testing.T) {
-	for _, upgrade := range []bool{false, true} {
-		t.Run(map[bool]string{false: "fresh", true: "previous-release"}[upgrade], func(t *testing.T) {
+	for _, schema := range []string{"fresh", "previous-release", "before-payment-threshold"} {
+		t.Run(schema, func(t *testing.T) {
+			upgrade := schema != "fresh"
 			useScheduledChannelDatabase(t)
 			tables := []any{&TopUp{}, &CommunityReferralConfig{}, &CommunityReferralCode{}, &CommunityReferral{}}
 			t.Cleanup(func() { require.NoError(t, DB.Migrator().DropTable(tables...)) })
 			if upgrade {
 				require.NoError(t, DB.AutoMigrate(&TopUp{}, &CommunityReferralConfig{}, &CommunityReferralCode{}))
-				// The released referral schema predates only the per-invitation payment threshold.
 				current := reflect.TypeFor[CommunityReferral]()
 				fields := []reflect.StructField{}
 				for i := range current.NumField() {
 					field := current.Field(i)
-					if field.Name != "MinTopUpFen" {
+					if field.Name != "CreditedQuotaPerPoint" && (schema != "before-payment-threshold" || field.Name != "MinTopUpFen") {
 						fields = append(fields, field)
 					}
 				}
@@ -591,6 +633,7 @@ func TestCommunityReferralSchemaUpgrade(t *testing.T) {
 					require.NoError(t, DB.First(&referral, "invitee_id = ?", id).Error)
 					assert.Equal(t, int64(3), referral.ConfigVersion)
 					assert.Zero(t, referral.MinTopUpFen)
+					assert.Zero(t, referral.CreditedQuotaPerPoint)
 					assert.Equal(t, int64(700), referral.InviterQuota)
 					assert.Equal(t, int64(900), referral.InviteeQuota)
 					if id == 11 {

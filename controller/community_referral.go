@@ -45,6 +45,14 @@ func CommunityReferral(c *gin.Context) {
 		result, err = model.GetCommunityReferralOverview(origin, request.UserID, request.Cursor)
 	case "config":
 		result, err = model.GetUnifiedReferralConfig()
+	case "issued-total":
+		if request.UserID != 0 || request.Cursor != 0 {
+			communitySSOError(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		var points string
+		points, err = model.CommunityReferralIssuedPoints(origin)
+		result = gin.H{"totalPoints": points}
 	default:
 		communitySSOError(c, http.StatusBadRequest, "invalid_request")
 		return
