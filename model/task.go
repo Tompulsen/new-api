@@ -134,10 +134,8 @@ type TaskPrivateData struct {
 	PluginState json.RawMessage `json:"plugin_state,omitempty"`
 	// PollFailures counts consecutive unrecognized or transient poll outcomes.
 	PollFailures int `json:"poll_failures,omitempty"`
-	// ResultDiscarded marks an immediate terminal result whose submit route
-	// declared retainResult: false. The upstream snapshot was never written
-	// and every retrieval surface treats the task as not found. The zero
-	// value keeps historical rows retained and retrievable.
+	// ResultDiscarded marks an immediate result delivered inline by openai_image
+	// or a route with retainResult: false. Retrieval treats the task as missing.
 	ResultDiscarded bool `json:"result_discarded,omitempty"`
 	// CredentialAccount is the account of the plugin credential that
 	// submitted the task, which polls the task and fetches its content.
@@ -240,6 +238,11 @@ func (p *TaskPrivateData) Scan(val any) error {
 }
 
 func (p TaskPrivateData) Value() (driver.Value, error) {
+	if p.ResultDiscarded {
+		// A plugin can return the inline image itself as the result URL.
+		// The submit presenter and report still have the in-memory result.
+		p.ResultURL = ""
+	}
 	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.WalletOperationID == "" && p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
@@ -400,8 +403,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	var tasks []*Task
-	err := DB.Where("progress != ?", "100%").
-		Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+	err := DB.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
 		Where("submit_time < ?", cutoffUnix).
 		Order("submit_time").
 		Limit(limit).
@@ -415,8 +417,8 @@ func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 func GetAllUnFinishSyncTasks(limit int) []*Task {
 	var tasks []*Task
 	var err error
-	// get all tasks progress is not 100%
-	query := DB.Where("progress != ? AND status NOT IN ?", "100%", []string{TaskStatusFailure, TaskStatusSuccess})
+	// Upstream progress can reach 100% before the task enters a terminal state.
+	query := DB.Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess)
 	if UnifiedWalletEnabled() {
 		query = query.Or("id IN (?)", DB.Model(&UnifiedWalletOperation{}).Select("task_id").Where("state = ? AND task_id > 0", "reserved"))
 	}
@@ -440,7 +442,6 @@ func HasUnfinishedSyncTasks() bool {
 	}
 	var id int64
 	err := DB.Model(&Task{}).
-		Where("progress != ?", "100%").
 		Where("status != ?", TaskStatusFailure).
 		Where("status != ?", TaskStatusSuccess).
 		Limit(1).

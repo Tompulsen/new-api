@@ -234,6 +234,20 @@ func passwordLoginCandidates(tx *gorm.DB, identifier string) ([]User, error) {
 	if err := tx.Unscoped().Where("id IN ?", keys).Order("id").Find(&users).Error; err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
 	}
+	if len(users) > 1 && strings.Contains(identifier, "@") {
+		// An exact current mailbox must identify one account. A migrated
+		// alias shared with another account still uses identity selection.
+		matchedEmail := false
+		for _, user := range users {
+			if user.DeletedAt.Valid || NormalizeEmail(user.Email) != identifier {
+				continue
+			}
+			if matchedEmail {
+				return nil, ErrInvalidCredentials
+			}
+			matchedEmail = true
+		}
+	}
 	return users, nil
 }
 

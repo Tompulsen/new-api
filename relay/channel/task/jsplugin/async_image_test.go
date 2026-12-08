@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pluginkit"
 	"github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -44,7 +45,7 @@ func TestAsyncImageConfigurableTaskContract(t *testing.T) {
 	ctx["files"] = []any{map[string]any{"field": "image", "ref": "ref-1", "filename": "reference.png"}}
 	require.NoError(t, plugin.Engine.CallInto(t.Context(), &request, "buildSubmitRequest", ctx))
 	assert.Equal(t, "multipart", request.BodyType)
-	assert.Contains(t, request.Parts, requestPart{Name: "response_format", Value: "async"})
+	assert.Contains(t, request.Parts, pluginkit.RequestPart{Name: "response_format", Value: "async"})
 	delete(ctx, "files")
 
 	settings["submit_parameters"] = map[string]any{"wait": false, "n": 2}
@@ -81,7 +82,7 @@ func TestAsyncImageConfigurableTaskContract(t *testing.T) {
 	assert.Equal(t, "https://vendor.example/v1/tasks/vendor%2Fid%3Fprivate", request.URL, "polling uses the submitted configuration snapshot")
 
 	for _, tc := range []struct{ upstream, want string }{{"queued", "QUEUED"}, {"processing", "IN_PROGRESS"}, {"completed", "SUCCESS"}, {"failed", "FAILURE"}} {
-		var result taskResult
+		var result pluginkit.TaskResult
 		body := map[string]any{"status": tc.upstream, "progress": 42, "result": map[string]any{"data": []any{map[string]any{"url": "https://cdn.example/image.png"}}}, "error": map[string]any{"message": "generation rejected"}}
 		require.NoError(t, plugin.Engine.CallInto(t.Context(), &result, "parseTaskResult", ctx, body))
 		assert.Equal(t, tc.want, result.Status)
