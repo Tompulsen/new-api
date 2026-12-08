@@ -77,6 +77,9 @@ func resolveUserSortOptions(sortOptions []UserSortOptions) UserSortOptions {
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
+	RegistrationSource    *RegistrationSource `json:"-" gorm:"-"`
+	RegistrationBonusHeld bool                `json:"-" gorm:"-"`
+
 	Id                   int                        `json:"id"`
 	Username             string                     `json:"username" gorm:"unique;index" validate:"max=20"`
 	Password             string                     `json:"password" gorm:"not null;" validate:"min=8,max=128"`
@@ -654,17 +657,22 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 }
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
+	if err := prepareRegistrationSourceTx(tx, user.RegistrationSource); err != nil {
+		return err
+	}
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = NormalizeEmail(user.Email)
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
 	}
-	if user.Password == "" {
-		return nil
+	if user.Password != "" {
+		var err error
+		user.Password, err = common.HashAccountPassword(user.Password)
+		if err != nil {
+			return err
+		}
 	}
-	var err error
-	user.Password, err = common.HashAccountPassword(user.Password)
-	return err
+	return nil
 }
 
 // BindEmailToUser atomically checks email availability and assigns it to the
@@ -727,6 +735,9 @@ func (user *User) Insert(inviterId int) error {
 			if err := ClaimLoginIdentifiersWithTx(tx, user.Id, user.Username, user.Email); err != nil {
 				return err
 			}
+			if err := recordRegistrationSourceTx(tx, user); err != nil {
+				return err
+			}
 			return bindCommunityReferralTx(tx, user)
 		})
 	}); err != nil {
@@ -753,8 +764,8 @@ func (user *User) finishInsert(inviterId int) {
 		}
 	}
 
-	if common.QuotaForNewUser > 0 {
-		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
+	if user.Quota > 0 {
+		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(user.Quota)}))
 	}
 	if inviterId != 0 && !UnifiedWalletEnabled() && operation_setting.IsPaymentComplianceConfirmed() {
 		if common.QuotaForInvitee > 0 {
@@ -796,6 +807,9 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 		if err := ClaimLoginIdentifiersWithTx(tx, user.Id, user.Username, user.Email); err != nil {
 			return err
 		}
+		if err := recordRegistrationSourceTx(tx, user); err != nil {
+			return err
+		}
 		return bindCommunityReferralTx(tx, user)
 	})
 }
@@ -816,8 +830,8 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 		}
 	}
 
-	if common.QuotaForNewUser > 0 {
-		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
+	if user.Quota > 0 {
+		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(user.Quota)}))
 	}
 	if inviterId != 0 && !UnifiedWalletEnabled() && operation_setting.IsPaymentComplianceConfirmed() {
 		if common.QuotaForInvitee > 0 {

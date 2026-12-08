@@ -237,10 +237,15 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
 	c.Set("login_method", bundle.Session.LoginMethod)
 	model.UpdateUserLastLoginAt(user.Id)
+	if source := registrationSourceFromContext(c); source != nil {
+		if err := model.RecordRegistrationLogin(user.Id, *source); err != nil {
+			common.SysError("account source observation failed")
+		}
+	}
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"message": "",
 		"success": true,
 		"data": gin.H{
@@ -250,7 +255,12 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 			"session":           bundle.Session,
 			"user":              buildSelfUserData(user),
 		},
-	})
+	}
+	if c.GetBool("registration_bonus_held") {
+		response["notice_code"] = "REGISTRATION_BONUS_REVIEW"
+		response["notice"] = "Registration succeeded; the new-user bonus requires administrator review"
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func Register(c *gin.Context) {
@@ -313,6 +323,7 @@ func Register(c *gin.Context) {
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
 	cleanUser := model.User{
+		RegistrationSource:  registrationSourceFromContext(c),
 		Username:            user.Username,
 		Password:            user.Password,
 		DisplayName:         user.Username,
@@ -337,6 +348,9 @@ func Register(c *gin.Context) {
 		err = cleanUser.Insert(inviterId)
 	}
 	if err != nil {
+		if writeRegistrationAbuseError(c, err) {
+			return
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			common.ApiErrorT(c, "Email address is already in use")
 			return
@@ -381,10 +395,12 @@ func Register(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	result := gin.H{"success": true, "message": ""}
+	if cleanUser.RegistrationBonusHeld {
+		result["notice_code"] = "REGISTRATION_BONUS_REVIEW"
+		result["notice"] = "Registration succeeded; the new-user bonus requires administrator review"
+	}
+	c.JSON(http.StatusOK, result)
 	return
 }
 

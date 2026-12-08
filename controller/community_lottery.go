@@ -94,8 +94,14 @@ func CommunityLotteryCredit(c *gin.Context) {
 		RewardKind    common.RawMessage `json:"reward_kind"`
 		ValidityHours common.RawMessage `json:"validity_hours"`
 		Points        *int64            `json:"points"`
+		WelfareScope  string            `json:"welfare_scope"`
+		WelfarePeriod string            `json:"welfare_period"`
 	}
 	if !strings.HasPrefix(c.GetHeader("Content-Type"), "application/json") || common.DecodeJsonBody(c.Request.Body, &request) != nil || request.ClientID != origin {
+		communitySSOError(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if (request.WelfareScope != "" || request.WelfarePeriod != "") && !model.ValidateWelfareScope(request.WelfareScope, request.WelfarePeriod) {
 		communitySSOError(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -116,10 +122,16 @@ func CommunityLotteryCredit(c *gin.Context) {
 			}
 			reward.Points = *request.Points
 		}
+		reward.WelfareScope, reward.WelfarePeriod = request.WelfareScope, request.WelfarePeriod
 		rewards = append(rewards, reward)
+	} else if request.WelfareScope != "" {
+		rewards = append(rewards, model.CommunityLotteryReward{WelfareScope: request.WelfareScope, WelfarePeriod: request.WelfarePeriod})
 	}
 	receipt, replayed, err := model.CreditCommunityLottery(request.UserID, request.Reference, request.Cents, rewards...)
 	if err != nil {
+		if writeRegistrationAbuseError(c, err) {
+			return
+		}
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, model.ErrLotteryCreditConflict) {
 			status = http.StatusConflict

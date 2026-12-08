@@ -17,6 +17,8 @@ var lotteryReference = regexp.MustCompile(`^community_lottery_[a-zA-Z0-9]{1,32}_
 var ErrLotteryCreditConflict = errors.New("lottery credit reference already has different parameters")
 
 type CommunityLotteryCreditSnapshot struct {
+	WelfareScope    string `json:"welfare_scope,omitempty"`
+	WelfarePeriod   string `json:"welfare_period,omitempty"`
 	QuotaAdded      int    `json:"quota_added"`
 	QuotaPerUSD     string `json:"quota_per_usd"`
 	RewardKind      string `json:"reward_kind,omitempty"`
@@ -30,6 +32,8 @@ type CommunityLotteryCreditSnapshot struct {
 }
 
 type CommunityLotteryReward struct {
+	WelfareScope  string
+	WelfarePeriod string
 	Kind          string
 	ValidityHours int
 	Points        int64
@@ -190,9 +194,9 @@ func communityLotteryReceiptMatches(receipt *TopUp, userID int, cents int64, rew
 		return false
 	}
 	if receipt.LotteryCredit == nil {
-		return reward.Kind == "" && reward.ValidityHours == 0
+		return reward.Kind == "" && reward.ValidityHours == 0 && reward.WelfareScope == "" && reward.WelfarePeriod == ""
 	}
-	return receipt.LotteryCredit.RewardKind == reward.Kind && receipt.LotteryCredit.ValidityHours == reward.ValidityHours && receipt.LotteryCredit.RequestedPoints == reward.Points
+	return receipt.LotteryCredit.RewardKind == reward.Kind && receipt.LotteryCredit.ValidityHours == reward.ValidityHours && receipt.LotteryCredit.RequestedPoints == reward.Points && receipt.LotteryCredit.WelfareScope == reward.WelfareScope && receipt.LotteryCredit.WelfarePeriod == reward.WelfarePeriod
 }
 
 // CreditCommunityLottery commits the unique receipt and its reward together.
@@ -207,7 +211,10 @@ func CreditCommunityLottery(userID int, reference string, cents int64, rewards .
 	}
 	if len(rewards) == 1 {
 		reward = rewards[0]
-		if reward.Kind != WalletCharity || reward.ValidityHours < 1 || reward.ValidityHours > 8760 || reward.Points < 0 || reward.Points > 1000000000 {
+		if (reward.WelfareScope != "" || reward.WelfarePeriod != "") && !ValidateWelfareScope(reward.WelfareScope, reward.WelfarePeriod) {
+			return nil, false, ErrInvalidTopUpQuota
+		}
+		if (reward.Kind == "" && (reward.WelfareScope == "" || reward.ValidityHours != 0 || reward.Points != 0)) || (reward.Kind != "" && (reward.Kind != WalletCharity || reward.ValidityHours < 1 || reward.ValidityHours > 8760 || reward.Points < 0 || reward.Points > 1000000000)) {
 			return nil, false, ErrInvalidTopUpQuota
 		}
 	}
@@ -236,6 +243,15 @@ func CreditCommunityLottery(userID int, reference string, cents int64, rewards .
 		if user.Status != common.UserStatusEnabled {
 			return ErrInvalidTopUpQuota
 		}
+		if reward.WelfareScope != "" {
+			decision, err := welfareEligibilityTx(tx, userID, reward.WelfareScope, reward.WelfarePeriod, true)
+			if err != nil {
+				return err
+			}
+			if !decision.Allowed {
+				return &RegistrationAbuseError{Code: decision.Code, Reason: decision.Reason}
+			}
+		}
 		var quotaPerPoint int64
 		if reward.Kind == WalletCharity {
 			if !UnifiedWalletEnabled() {
@@ -263,7 +279,7 @@ func CreditCommunityLottery(userID int, reference string, cents int64, rewards .
 			return ErrInvalidTopUpQuota
 		}
 		now := common.GetTimestamp()
-		snapshot := &CommunityLotteryCreditSnapshot{QuotaAdded: quota, QuotaPerUSD: ratio.String(), RequestedPoints: reward.Points}
+		snapshot := &CommunityLotteryCreditSnapshot{QuotaAdded: quota, QuotaPerUSD: ratio.String(), RequestedPoints: reward.Points, WelfareScope: reward.WelfareScope, WelfarePeriod: reward.WelfarePeriod}
 		if reward.Kind == WalletCharity {
 			duration := int64(reward.ValidityHours) * 3600
 			if int64(quota)%quotaPerPoint != 0 || now <= 0 || now > int64(common.MaxWalletQuota)-duration {

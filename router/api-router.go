@@ -17,6 +17,7 @@ import (
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.QXChatLoginClientIP())
+	apiRouter.Use(middleware.RegistrationSource())
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.AccessTokenAudit())
@@ -31,6 +32,9 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.POST("/community-sso/referrals", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityReferral)
 		apiRouter.POST("/community-sso/lottery", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityLotteryCredit)
 		apiRouter.POST("/community-sso/lottery/charity", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityLotteryCredit)
+		apiRouter.GET("/community-sso/abuse/eligibility", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), controller.CommunityAbuseEligibility)
+		apiRouter.GET("/community-sso/abuse/sources", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), controller.CommunityAbuseSources)
+		apiRouter.POST("/community-sso/abuse/policy", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityAbusePolicy)
 		apiRouter.GET("/community-sso/config", middleware.DisableCache(), controller.CommunitySSOConfig)
 		apiRouter.POST("/studio-sso/authorize", middleware.UserAuth(), middleware.UserCriticalRateLimit("studio-sso"), middleware.DisableCache(), anonymousRequestBodyLimit, controller.StudioSSOAuthorize)
 		apiRouter.POST("/studio-sso/token", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.StudioSSOToken)
