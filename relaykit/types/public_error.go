@@ -8,7 +8,8 @@ func PublicErrorCode(code string) ErrorCode {
 	switch ErrorCode(code) {
 	case ErrorCodeBadRequestBody:
 		return ErrorCodeInvalidRequest
-	case ErrorCodeSensitiveWordsDetected, "content_filter", "content_policy_violation", "safety", "DataInspectionFailed":
+	case ErrorCodeSensitiveWordsDetected, "content_filter", "content_policy_violation", "safety", "DataInspectionFailed",
+		"upstream_policy_refusal_text", "upstream_content_policy_reject", "upstream_safety_rejected":
 		return ErrorCodePromptBlocked
 	case ErrorCodeInvalidRequest, ErrorCodeRequestRejected, ErrorCodeResponseRejected,
 		ErrorCodePromptBlocked, ErrorCodeAccessDenied, ErrorCodeModelNotFound, ErrorCodeInsufficientUserQuota:

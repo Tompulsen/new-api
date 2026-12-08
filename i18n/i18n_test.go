@@ -62,13 +62,18 @@ func TestPublicErrorReturnsOnlyLocalMessages(t *testing.T) {
 		{418, "E90017", 418, "请求未能完成。"},
 		{400, "E90017", 400, "请求未能完成。"},
 		{400, "content_policy_violation", 400, "请求未通过内容安全检查。"},
+		{400, "upstream_policy_refusal_text", 400, "请求未通过内容安全检查。"},
+		{400, "upstream_content_policy_reject", 400, "请求未通过内容安全检查。"},
+		{400, "upstream_safety_rejected", 400, "请求未通过内容安全检查。"},
+		{403, "content_policy_violation", 403, "请求未通过内容安全检查。"},
+		{400, "upstream_text_reply", 400, "请求未能完成。"},
 		{400, "DataInspectionFailed", 400, "请求未通过内容安全检查。"},
 		{200, "content_policy_violation", 502, "服务暂时不可用。"},
 		{600, "E90017", 502, "服务暂时不可用。"},
 	} {
 		status, message := PublicError(c, tc.status, tc.code)
 		assert.Equal(t, tc.wantStatus, status)
-		assert.Equal(t, tc.wantMessage, message)
+		assert.Equal(t, tc.wantMessage, message, tc.code)
 	}
 }
 
