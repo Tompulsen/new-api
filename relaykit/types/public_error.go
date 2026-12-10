@@ -12,7 +12,7 @@ func PublicErrorCode(code string) ErrorCode {
 		"upstream_policy_refusal_text", "upstream_content_policy_reject", "upstream_safety_rejected":
 		return ErrorCodePromptBlocked
 	case ErrorCodeInvalidRequest, ErrorCodeRequestRejected, ErrorCodeResponseRejected,
-		ErrorCodePromptBlocked, ErrorCodeAccessDenied, ErrorCodeModelNotFound, ErrorCodeInsufficientUserQuota:
+		ErrorCodePromptBlocked, ErrorCodeAccessDenied, ErrorCodeModelNotFound, ErrorCodeInsufficientUserQuota, "upstream_image_result_invalid":
 		return ErrorCode(code)
 	default:
 		return ""
@@ -24,6 +24,9 @@ func PublicErrorCode(code string) ErrorCode {
 func PublicError(status int, code string) (int, string) {
 	if status < 400 || status > 599 {
 		return http.StatusBadGateway, "Service temporarily unavailable."
+	}
+	if code == "upstream_image_result_invalid" {
+		return status, "The upstream returned an invalid image result. This request will not be retried automatically. Please choose another model or try again later."
 	}
 	if status < 500 {
 		switch PublicErrorCode(code) {

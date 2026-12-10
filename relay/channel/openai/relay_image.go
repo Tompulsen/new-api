@@ -38,6 +38,9 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	if embedded := service.EmbeddedUpstreamError(responseBody); embedded != nil {
 		return nil, embedded
 	}
+	if invalid := communityImageResultError(c, info, responseBody); invalid != nil {
+		return nil, invalid
+	}
 
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 

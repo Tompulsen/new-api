@@ -2,6 +2,7 @@ package i18n
 
 // The protocol module exposes fixed English messages, also used as web translation keys.
 var publicErrorMessageIDs = map[string]string{
+	"The upstream returned an invalid image result. This request will not be retried automatically. Please choose another model or try again later.": "relay.upstream_image_invalid",
 	"Service temporarily unavailable.":                 "relay.public.unavailable",
 	"The request was blocked by the content policy.":   "relay.public.content_policy",
 	"Model not found.":                                 "relay.public.model_not_found",

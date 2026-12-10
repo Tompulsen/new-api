@@ -62,6 +62,7 @@ relay.retry_no_available_channel: "分组 {{.Group}} 下模型 {{.Model}} 的可
 relay.access_token_unsupported: "暂不支持使用 access token"
 relay.request_rejected: "请求被策略拒绝"
 relay.request_plugin_failed: "请求处理插件执行失败"
+relay.upstream_image_invalid: "上游未返回可用的图片结果，本次请求不会自动重复生成。请更换模型或稍后重试。"
 relay.response_rejected: "回复被策略中止"
 relay.empty_response: "上游未返回有效回答，本次请求不会自动重试。"
 relay.upstream_service_disabled: "上游模型服务暂不可用，请更换模型或稍后重试。"

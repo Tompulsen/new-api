@@ -1,0 +1,156 @@
+package openai
+
+import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+)
+
+// The delivery worker accepts at most ten results, independently of request billing limits.
+const maxCommunityImageResults = 10
+
+// Reject unusable community results before output and settlement. The normal
+// request-failure hook then releases the original reservation without regenerating.
+func communityImageResultError(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.NewAPIError {
+	userID := c.GetInt(common.CommunityWalletUserKey)
+	if userID <= 0 || info == nil || userID != info.UserId {
+		return nil
+	}
+	reason, host := validateCommunityImageResult(body)
+	if reason == "" {
+		return nil
+	}
+	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "upstream_image_result_invalid")
+	logger.LogWarn(c, fmt.Sprintf("Community image result rejected before settlement: reason=%s host=%q", reason, host))
+	_, message := i18n.PublicError(c, http.StatusBadGateway, "upstream_image_result_invalid")
+	return types.NewOpenAIError(fmt.Errorf("%s", message),
+		"upstream_image_result_invalid", http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+}
+
+func validateCommunityImageResult(body []byte) (string, string) {
+	data := ojson.GetBytesNoCopy(body, "data")
+	var items []ojson.Result
+	if data.IsObject() {
+		items = []ojson.Result{data}
+	} else if data.IsArray() {
+		items = data.Array()
+	} else if data.Exists() && data.Type != ojson.Null {
+		return "invalid_image_data", ""
+	}
+	if len(items) > maxCommunityImageResults {
+		return "image_count_exceeded", ""
+	}
+	seen := make(map[string]bool)
+	count := 0
+	for _, item := range items {
+		if !item.IsObject() {
+			return "invalid_image_item", ""
+		}
+		source := item.Get("url")
+		if source.Type == ojson.String {
+			seen[source.Str] = true
+		}
+		inline := item.Get("b64_json")
+		if inline.Type == ojson.String && validCommunityInlineImage(inline.Str) {
+			count++
+			continue
+		}
+		if inline.Exists() && inline.Type != ojson.Null && inline.Type != ojson.String {
+			return "invalid_image_base64", ""
+		}
+		if source.Type != ojson.String || source.Str == "" {
+			return "missing_usable_image", ""
+		}
+		if reason, host := communityImageURLFailure(source.Str); reason != "" {
+			return reason, host
+		}
+		count++
+	}
+	// Some compatible providers add URL-only results outside the standard data.
+	urls := ojson.GetBytesNoCopy(body, "image_urls")
+	if urls.Exists() {
+		if !urls.IsArray() || len(urls.Array()) > maxCommunityImageResults {
+			return "invalid_image_urls", ""
+		}
+		for _, source := range urls.Array() {
+			if source.Type != ojson.String || source.Str == "" {
+				return "invalid_image_url", ""
+			}
+			if seen[source.Str] {
+				continue
+			}
+			if reason, host := communityImageURLFailure(source.Str); reason != "" {
+				return reason, host
+			}
+			seen[source.Str] = true
+			count++
+		}
+	}
+	if count == 0 || count > maxCommunityImageResults {
+		return "invalid_image_count", ""
+	}
+	return "", ""
+}
+
+func communityImageURLFailure(raw string) (string, string) {
+	if len(raw) > 16384 || strings.IndexFunc(raw, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		return "invalid_image_url", ""
+	}
+	target, err := url.Parse(raw)
+	if err != nil || target.Hostname() == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return "invalid_image_url", ""
+	}
+	host := target.Hostname()
+	if len(host) > 253 || strings.ContainsAny(host, "%\\") {
+		return "invalid_image_host", ""
+	}
+	if port := target.Port(); port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number < 1 || number > 65535 {
+			return "invalid_image_port", host
+		}
+	}
+	// DNS and redirects remain checked by the image worker's protected egress.
+	// Do not use global fetch settings, which may permit provider-internal APIs.
+	policy := common.SSRFProtection{}
+	if address := net.ParseIP(host); address != nil && !policy.IsIPAccessAllowed(address) {
+		return "blocked_image_destination", host
+	}
+	return "", ""
+}
+
+func validCommunityInlineImage(value string) bool {
+	const maximum = 64 << 20
+	if value == "" || len(value)%4 != 0 || len(value) > base64.StdEncoding.EncodedLen(maximum) || strings.ContainsAny(value, "\r\n") {
+		return false
+	}
+	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(value))
+	header := make([]byte, 12)
+	n, err := io.ReadFull(reader, header)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	header = header[:n]
+	if !bytes.HasPrefix(header, []byte("\x89PNG\r\n\x1a\n")) && !bytes.HasPrefix(header, []byte("\xff\xd8\xff")) &&
+		!bytes.HasPrefix(header, []byte("GIF87a")) && !bytes.HasPrefix(header, []byte("GIF89a")) &&
+		!(len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WEBP") {
+		return false
+	}
+	remaining, err := io.Copy(io.Discard, reader)
+	return err == nil && int64(n)+remaining <= maximum
+}

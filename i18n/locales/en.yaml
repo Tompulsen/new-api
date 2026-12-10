@@ -61,6 +61,7 @@ relay.retry_no_available_channel: "No available channel for model {{.Model}} und
 relay.access_token_unsupported: "Access tokens are not supported here"
 relay.request_rejected: "Request rejected by policy"
 relay.request_plugin_failed: "A request plugin failed"
+relay.upstream_image_invalid: "The upstream returned an invalid image result. This request will not be retried automatically. Please choose another model or try again later."
 relay.response_rejected: "Response stopped by policy"
 relay.empty_response: "The upstream returned no usable response. This request will not be retried automatically."
 relay.upstream_service_disabled: "The upstream model service is temporarily unavailable. Please choose another model or try again later."
