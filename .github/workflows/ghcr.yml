@@ -79,6 +79,7 @@ jobs:
         run: |
           for dialect in sqlite mysql postgres; do
             TEST_TASK_DB_DIALECT="$dialect" go test ./model -run '^TestUserSessionIssuanceDatabaseMatrix$' -count=1 -v
+            TEST_SECURITY_DIALECT="$dialect" go test ./controller -run '^TestQXChatSSOSession' -count=1 -v
           done
           go test ./service -run '^TestCreateLoginSession|^TestLoginSession|^TestPasswordResetDoesNotClearSessionIssuanceHistory' -count=1
           go test ./controller -run '^TestStudioSSO|^TestSessionIssuanceLimit' -count=1

@@ -185,10 +185,20 @@ func writeQXChatSessionResponse(c *gin.Context, status int, result any) {
 	c.Data(status, "application/json", body)
 }
 
+func isInvalidQXChatSession(err error) bool {
+	return errors.Is(err, model.ErrAuthFlowInvalid) || errors.Is(err, model.ErrAuthFlowExpired) ||
+		errors.Is(err, model.ErrAuthFlowConsumed) || errors.Is(err, model.ErrUserSessionInactive) ||
+		errors.Is(err, model.ErrQXChatIdentityInactive) || errors.Is(err, gorm.ErrRecordNotFound)
+}
+
 func QXChatSessionExchange(c *gin.Context) {
 	body, err := readQXChatSessionRequest(c)
 	if err != nil {
-		writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false})
+		status := http.StatusServiceUnavailable
+		if isInvalidQXChatSession(err) {
+			status = http.StatusUnauthorized
+		}
+		writeQXChatSessionResponse(c, status, gin.H{"active": false, "code": "request_invalid"})
 		return
 	}
 	var request struct {
@@ -199,20 +209,30 @@ func QXChatSessionExchange(c *gin.Context) {
 		return
 	}
 	// Failed audience checks roll back consumption, as in CommunitySSOUserinfo.
+	unavailable := false
 	for _, origin := range ssoOrigins("QXCHAT_SSO") {
 		identity, err := service.ExchangeQXChatIdentitySession(c.Request.Context(), request.AccessToken, origin)
 		if err == nil {
 			writeQXChatSessionResponse(c, http.StatusOK, identity)
 			return
 		}
+		unavailable = unavailable || !isInvalidQXChatSession(err)
 	}
-	writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false})
+	if unavailable {
+		writeQXChatSessionResponse(c, http.StatusServiceUnavailable, gin.H{"active": false})
+		return
+	}
+	writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false, "code": "session_invalid"})
 }
 
 func QXChatSessionValidate(c *gin.Context) {
 	body, err := readQXChatSessionRequest(c)
 	if err != nil {
-		writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false})
+		status := http.StatusServiceUnavailable
+		if isInvalidQXChatSession(err) {
+			status = http.StatusUnauthorized
+		}
+		writeQXChatSessionResponse(c, status, gin.H{"active": false, "code": "request_invalid"})
 		return
 	}
 	var request struct {
@@ -225,6 +245,7 @@ func QXChatSessionValidate(c *gin.Context) {
 		writeQXChatSessionResponse(c, http.StatusBadRequest, gin.H{"active": false})
 		return
 	}
+	unavailable := false
 	for _, origin := range ssoOrigins("QXCHAT_SSO") {
 		identity, err := model.ValidateQXChatSession(request.SessionProof, origin, request.SourceID, request.UserID)
 		if err == nil {
@@ -240,6 +261,11 @@ func QXChatSessionValidate(c *gin.Context) {
 			writeQXChatSessionResponse(c, http.StatusOK, identity)
 			return
 		}
+		unavailable = unavailable || !isInvalidQXChatSession(err)
 	}
-	writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false})
+	if unavailable {
+		writeQXChatSessionResponse(c, http.StatusServiceUnavailable, gin.H{"active": false})
+		return
+	}
+	writeQXChatSessionResponse(c, http.StatusUnauthorized, gin.H{"active": false, "code": "session_invalid"})
 }

@@ -1159,7 +1159,7 @@ func qxchatSessionRequest(t *testing.T, path string, input any, nonce string, ha
 }
 
 func TestQXChatSSOSessionProofIsBoundToLiveParentSession(t *testing.T) {
-	for _, scenario := range []string{"session revoked", "auth version", "user disabled", "expired proof"} {
+	for _, scenario := range []string{"session revoked", "auth version", "user disabled", "expired proof", "expired parent", "consumed proof", "legacy renewal", "proof storage failure", "identity storage failure", "parent storage failure", "nonce storage failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			user, auth := setupQXChatIdentityTest(t)
 			startQXChatSourceFixture(t)
@@ -1181,7 +1181,10 @@ func TestQXChatSSOSessionProofIsBoundToLiveParentSession(t *testing.T) {
 			require.NotEmpty(t, proof.SessionProof)
 			assert.Equal(t, user.Id, proof.UserID)
 			assert.Equal(t, qxchatTestSource, proof.SourceID)
-			assert.LessOrEqual(t, proof.ExpiresAt, time.Now().Add(24*time.Hour).Unix())
+			var parent model.UserSession
+			require.NoError(t, model.DB.Where("sid = ?", auth.SessionID).First(&parent).Error)
+			assert.Equal(t, parent.ExpiresAt, proof.ExpiresAt)
+			assert.Greater(t, proof.ExpiresAt, time.Now().Add(24*time.Hour).Unix())
 			_, err = model.ExchangeQXChatSession(token, "https://qxchat.example.com")
 			assert.Error(t, err)
 			_, err = model.ConsumeCommunityIdentity(proof.SessionProof, "https://qxchat.example.com")
@@ -1194,6 +1197,31 @@ func TestQXChatSSOSessionProofIsBoundToLiveParentSession(t *testing.T) {
 			assert.NotContains(t, response.Body.String(), proof.SessionProof)
 			response = qxchatSessionRequest(t, "/api/qxchat/session/validate", request, strings.Repeat("2", 32), QXChatSessionValidate)
 			assert.Equal(t, http.StatusUnauthorized, response.Code)
+			assert.NotContains(t, response.Body.String(), `"code":"session_invalid"`)
+			if strings.HasSuffix(scenario, "storage failure") {
+				t.Setenv("QXCHAT_SSO_ALLOWED_ORIGINS", "https://another.example.com")
+				table := map[string]string{"proof storage failure": "auth_flows", "identity storage failure": "qx_chat_identities", "parent storage failure": "user_sessions", "nonce storage failure": "auth_flows"}[scenario]
+				failStorage := func(tx *gorm.DB) {
+					if tx.Statement.Table == table {
+						tx.AddError(errors.New("temporary database failure"))
+					}
+				}
+				if scenario == "nonce storage failure" {
+					require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register("test:session_failure", failStorage))
+					defer model.DB.Callback().Create().Remove("test:session_failure")
+				} else {
+					require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register("test:session_failure", failStorage))
+					defer model.DB.Callback().Query().Remove("test:session_failure")
+				}
+				response = qxchatSessionRequest(t, "/api/qxchat/session/validate", request, strings.Repeat("3", 32), QXChatSessionValidate)
+				assert.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+				assert.NotContains(t, response.Body.String(), `"code":"session_invalid"`)
+				require.NoError(t, model.DB.Callback().Query().Remove("test:session_failure"))
+				require.NoError(t, model.DB.Callback().Create().Remove("test:session_failure"))
+				response = qxchatSessionRequest(t, "/api/qxchat/session/validate", request, strings.Repeat("4", 32), QXChatSessionValidate)
+				assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+				return
+			}
 			switch scenario {
 			case "session revoked":
 				require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", auth.SessionID).Update("revoked_at", time.Now().Unix()).Error)
@@ -1203,9 +1231,26 @@ func TestQXChatSSOSessionProofIsBoundToLiveParentSession(t *testing.T) {
 				require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
 			case "expired proof":
 				require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", "qxchat_session").Update("expires_at", time.Now().Add(-time.Minute)).Error)
+			case "expired parent":
+				require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", auth.SessionID).Update("expires_at", time.Now().Unix()-1).Error)
+			case "consumed proof":
+				require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", "qxchat_session").Update("consumed_at", time.Now()).Error)
+			case "legacy renewal":
+				require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", "qxchat_session").Update("expires_at", time.Now().Add(time.Hour)).Error)
 			}
 			response = qxchatSessionRequest(t, "/api/qxchat/session/validate", request, strings.Repeat("3", 32), QXChatSessionValidate)
+			if scenario == "legacy renewal" {
+				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+				var renewed model.QXChatSessionIdentity
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &renewed))
+				assert.Equal(t, parent.ExpiresAt, renewed.ExpiresAt)
+				var flow model.AuthFlow
+				require.NoError(t, model.DB.Where("purpose = ?", "qxchat_session").First(&flow).Error)
+				assert.Equal(t, parent.ExpiresAt, flow.ExpiresAt.Unix())
+				return
+			}
 			assert.Equal(t, http.StatusUnauthorized, response.Code, response.Body.String())
+			assert.Contains(t, response.Body.String(), `"code":"session_invalid"`)
 		})
 	}
 }

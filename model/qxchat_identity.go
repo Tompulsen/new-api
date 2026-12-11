@@ -552,13 +552,13 @@ func ExchangeQXChatSession(token, origin string) (*QXChatSessionIdentity, error)
 		}
 		var mapping QXChatIdentity
 		if err := tx.Where("user_id = ? AND state = ?", grant.UserID, QXChatIdentityActive).First(&mapping).Error; err != nil {
-			return ErrQXChatIdentityInactive
+			return err
 		}
 		var session UserSession
 		if err := tx.Where("sid = ? AND user_id = ?", grant.SessionID, grant.UserID).First(&session).Error; err != nil {
 			return err
 		}
-		expires := time.Unix(min(session.ExpiresAt, time.Now().Add(24*time.Hour).Unix()), 0)
+		expires := time.Unix(session.ExpiresAt, 0)
 		proof, _, err := createAuthFlowWithTx(tx, AuthFlowCreate{Purpose: qxchatSessionPurpose, UserId: grant.UserID, SessionId: grant.SessionID, Payload: flow.Payload, ExpiresAt: expires})
 		if err != nil {
 			return err
@@ -578,16 +578,37 @@ func ValidateQXChatSession(proof, origin, sourceID string, userID int) (*QXChatS
 		var flow AuthFlow
 		if err := applyAuthFlowMatch(tx, proof, AuthFlowMatch{Purpose: qxchatSessionPurpose, UserId: userID}).
 			Where("consumed_at IS NULL AND expires_at > ?", time.Now()).First(&flow).Error; err != nil {
-			return ErrAuthFlowInvalid
+			return err
 		}
 		if _, err := validateCommunityGrant(tx, &flow, origin); err != nil {
 			return err
 		}
 		var mapping QXChatIdentity
 		if err := tx.Where("source_id = ? AND user_id = ? AND state = ?", sourceID, userID, QXChatIdentityActive).First(&mapping).Error; err != nil {
-			return ErrQXChatIdentityInactive
+			return err
 		}
-		result = QXChatSessionIdentity{Active: true, UserID: userID, SourceID: mapping.SourceID, AuthorityVersion: mapping.AuthorityVersion, Username: mapping.SourceUsername, ExpiresAt: flow.ExpiresAt.Unix()}
+		var session UserSession
+		if err := tx.Where("sid = ? AND user_id = ?", flow.SessionId, userID).First(&session).Error; err != nil {
+			return err
+		}
+		// The parent is locked by validateCommunityGrant. Recheck the proof after
+		// acquiring its lock so renewal cannot restore an expired or consumed flow.
+		var live AuthFlow
+		if err := lockForUpdate(tx).Where("id = ?", flow.Id).First(&live).Error; err != nil {
+			return err
+		}
+		now := time.Now()
+		if live.ConsumedAt != nil || !live.ExpiresAt.After(now) || session.ExpiresAt <= now.Unix() ||
+			live.Payload != flow.Payload || live.SessionId != flow.SessionId || live.UserId != userID || live.Purpose != qxchatSessionPurpose {
+			return ErrAuthFlowInvalid
+		}
+		expires := time.Unix(session.ExpiresAt, 0)
+		if !live.ExpiresAt.Equal(expires) {
+			if err := tx.Model(&live).Update("expires_at", expires).Error; err != nil {
+				return err
+			}
+		}
+		result = QXChatSessionIdentity{Active: true, UserID: userID, SourceID: mapping.SourceID, AuthorityVersion: mapping.AuthorityVersion, Username: mapping.SourceUsername, ExpiresAt: expires.Unix()}
 		return nil
 	})
 	return &result, err
