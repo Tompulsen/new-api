@@ -75,7 +75,7 @@ jobs:
       - name: Verify session replacement on SQLite, MySQL and PostgreSQL
         env:
           TEST_MYSQL_DSN: root@tcp(127.0.0.1:3306)/referral_test?parseTime=true&charset=utf8mb4
-          TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres dbname=referral_test sslmode=disable
+          TEST_POSTGRES_DSN: postgres://postgres@127.0.0.1:5432/referral_test?sslmode=disable
         run: |
           for dialect in sqlite mysql postgres; do
             TEST_TASK_DB_DIALECT="$dialect" go test ./model -run '^TestUserSessionIssuanceDatabaseMatrix$' -count=1 -v
