@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -136,21 +135,31 @@ func communityImageURLFailure(raw string) (string, string) {
 
 func validCommunityInlineImage(value string) bool {
 	const maximum = 64 << 20
-	if value == "" || len(value)%4 != 0 || len(value) > base64.StdEncoding.EncodedLen(maximum) || strings.ContainsAny(value, "\r\n") {
+	if value == "" || len(value)%4 != 0 || len(value) > base64.StdEncoding.EncodedLen(maximum) ||
+		strings.IndexByte(value, '\r') >= 0 || strings.IndexByte(value, '\n') >= 0 {
 		return false
 	}
-	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(value))
-	header := make([]byte, 12)
-	n, err := io.ReadFull(reader, header)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return false
+	// Input is already buffered and newline-free. Decode complete base64
+	// quanta directly, requiring full blocks until the final padding.
+	const block = 16 << 10
+	var scratch [block / 4 * 3]byte
+	total := 0
+	for len(value) > 0 {
+		size := min(len(value), block)
+		n, err := base64.StdEncoding.Decode(scratch[:], common.StringToByteSlice(value[:size]))
+		if err != nil || (len(value) > block && n != len(scratch)) {
+			return false
+		}
+		if total == 0 {
+			header := scratch[:n]
+			if !bytes.HasPrefix(header, []byte("\x89PNG\r\n\x1a\n")) && !bytes.HasPrefix(header, []byte("\xff\xd8\xff")) &&
+				!bytes.HasPrefix(header, []byte("GIF87a")) && !bytes.HasPrefix(header, []byte("GIF89a")) &&
+				!(len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WEBP") {
+				return false
+			}
+		}
+		total += n
+		value = value[size:]
 	}
-	header = header[:n]
-	if !bytes.HasPrefix(header, []byte("\x89PNG\r\n\x1a\n")) && !bytes.HasPrefix(header, []byte("\xff\xd8\xff")) &&
-		!bytes.HasPrefix(header, []byte("GIF87a")) && !bytes.HasPrefix(header, []byte("GIF89a")) &&
-		!(len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WEBP") {
-		return false
-	}
-	remaining, err := io.Copy(io.Discard, reader)
-	return err == nil && int64(n)+remaining <= maximum
+	return total <= maximum
 }

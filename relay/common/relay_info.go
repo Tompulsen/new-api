@@ -91,6 +91,7 @@ type RelayInfo struct {
 	TokenUnlimited    bool
 	StartTime         time.Time
 	FirstResponseTime time.Time
+	ImageTiming       *ImageRelayTiming
 	isFirstResponse   bool
 	//SendLastReasoningResponse bool
 	IsStream               bool
@@ -1017,6 +1018,17 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 		info.convOptions = options
 	}
 	return options
+}
+
+// ImageRelayTiming records cumulative milliseconds since the relay started.
+// A new attempt replaces the previous one. Unreached milestones are omitted.
+type ImageRelayTiming struct {
+	RequestMS  int64  `json:"request_ms"`
+	HeadersMS  *int64 `json:"headers_ms,omitempty"`
+	BodyMS     *int64 `json:"body_ms,omitempty"`
+	VerifiedMS *int64 `json:"verified_ms,omitempty"`
+	WriteMS    *int64 `json:"write_ms,omitempty"`
+	BodyBytes  int    `json:"body_bytes"`
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {

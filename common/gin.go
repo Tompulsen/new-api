@@ -23,6 +23,12 @@ import (
 const KeyRequestBody = "key_request_body"
 const KeyBodyStorage = "key_body_storage"
 const keyBodyReadError = "key_body_read_error"
+const keyImageEditForm = "image_edit_form"
+
+type imageEditForm struct {
+	storage BodyStorage
+	form    *multipart.Form
+}
 
 var ErrRequestBodyTooLarge = errors.New("request body too large")
 
@@ -108,6 +114,10 @@ func GetBodyStorage(c *gin.Context) (BodyStorage, error) {
 
 // CleanupBodyStorage 清理请求体存储（应在请求结束时调用）
 func CleanupBodyStorage(c *gin.Context) {
+	if cached, _ := c.Get(keyImageEditForm); cached != nil {
+		_ = cached.(imageEditForm).form.RemoveAll()
+		c.Set(keyImageEditForm, nil)
+	}
 	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {
 		if bs, ok := storage.(BodyStorage); ok {
 			bs.Close()
@@ -434,8 +444,38 @@ func parseFormData(data []byte, v any) error {
 	return processFormMap(formMap, v)
 }
 
-func parseMultipartFormData(c *gin.Context, v any) error {
+// ImageEditForm shares the routing pass with validation. A request plugin
+// replacing the body invalidates the form. CleanupBodyStorage owns its files.
+func ImageEditForm(c *gin.Context) (*multipart.Form, error) {
+	storage, err := GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	if cached, _ := c.Get(keyImageEditForm); cached != nil {
+		previous := cached.(imageEditForm)
+		if previous.storage == storage {
+			c.Request.Body = io.NopCloser(storage)
+			return previous.form, nil
+		}
+		_ = previous.form.RemoveAll()
+		c.Set(keyImageEditForm, nil)
+	}
 	form, err := ParseMultipartFormReusable(c)
+	if err == nil {
+		c.Set(keyImageEditForm, imageEditForm{storage, form})
+	}
+	return form, err
+}
+
+func parseMultipartFormData(c *gin.Context, v any) error {
+	var form *multipart.Form
+	var err error
+	edit := c.Request.URL.Path == "/v1/images/edits"
+	if edit {
+		form, err = ImageEditForm(c)
+	} else {
+		form, err = ParseMultipartFormReusable(c)
+	}
 	if err != nil {
 		if errors.Is(err, errBoundaryNotFound) {
 			storage, err := GetBodyStorage(c)
@@ -451,7 +491,9 @@ func parseMultipartFormData(c *gin.Context, v any) error {
 		}
 		return err
 	}
-	defer form.RemoveAll()
+	if !edit {
+		defer form.RemoveAll()
+	}
 	formMap := make(map[string]any)
 	for key, vals := range form.Value {
 		if len(vals) == 1 {

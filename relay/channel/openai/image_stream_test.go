@@ -118,6 +118,36 @@ func TestImageCacheUsageAcrossResponseFormats(t *testing.T) {
 	}
 }
 
+func TestBufferedImageUsageAndTiming(t *testing.T) {
+	for _, tc := range []struct {
+		timings, usage string
+		want           int
+	}{
+		{`{"cache_n":7}`, `{"input_tokens":42}`, 7},
+		{`{"cache_n":7}`, `{"input_tokens":42,"input_tokens_details":{"cached_tokens":3}}`, 3},
+		{`{"cache_n":"invalid"}`, `{"input_tokens":42}`, 0},
+		{`"unexpected"`, `{"input_tokens":42}`, 0},
+	} {
+		body := `{"data":[{"b64_json":"` + strings.Repeat("A", 65536) + `"}],"usage":` + tc.usage + `,"timings":` + tc.timings + `}`
+		ctx, recorder, response, _ := newImageTestContext(t, body, "application/json", false)
+		response.ContentLength = int64(len(body))
+		info := relaycommon.GenRelayInfoImage(ctx, &dto.ImageRequest{})
+		info.ChannelMeta = &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI}
+		info.ImageTiming = &relaycommon.ImageRelayTiming{}
+		usage, apiErr := OpenaiImageHandler(ctx, info, response)
+		require.Nil(t, apiErr)
+		assert.Equal(t, tc.want, usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, body, recorder.Body.String())
+		assert.Equal(t, len(body), info.ImageTiming.BodyBytes)
+		require.NotNil(t, info.ImageTiming.BodyMS)
+		require.NotNil(t, info.ImageTiming.VerifiedMS)
+		require.NotNil(t, info.ImageTiming.WriteMS)
+		assert.LessOrEqual(t, *info.ImageTiming.BodyMS, *info.ImageTiming.VerifiedMS)
+		assert.LessOrEqual(t, *info.ImageTiming.VerifiedMS, *info.ImageTiming.WriteMS)
+		assert.False(t, info.FirstResponseTime.Before(info.StartTime))
+	}
+}
+
 func TestNormalizeOpenAIUsageMapsOutputImageTokens(t *testing.T) {
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30

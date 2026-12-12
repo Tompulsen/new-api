@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -104,5 +105,36 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 		c.Request.PostForm = nil
 
 		convertAndReplay(t, c, prompt)
+	})
+
+	t.Run("routing and validation use the current upload across rewrites", func(t *testing.T) {
+		c := newMultipartContext(t, "initial prompt")
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		var route struct {
+			Model string `json:"model"`
+		}
+		require.NoError(t, common.UnmarshalBodyReusable(c, &route))
+		require.Equal(t, "gpt-image-1", route.Model)
+		storage, err := common.GetBodyStorage(c)
+		require.NoError(t, err)
+		raw, err := storage.Bytes()
+		require.NoError(t, err)
+		patched, err := common.CreateBodyStorage(bytes.ReplaceAll(raw, []byte("initial prompt"), []byte("updated prompt")))
+		require.NoError(t, err)
+		require.NoError(t, storage.Close())
+		c.Set(common.KeyBodyStorage, patched)
+		c.Request.Body = io.NopCloser(patched)
+
+		request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesEdits)
+		require.NoError(t, err)
+		require.Equal(t, "updated prompt", request.Prompt)
+		request.Model = "mapped-model"
+		out, err := (&Adaptor{}).ConvertImageRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, *request)
+		require.NoError(t, err)
+		upstream := httptest.NewRequest(http.MethodPost, "/v1/images/edits", out.(io.Reader))
+		upstream.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+		require.NoError(t, upstream.ParseMultipartForm(32<<20))
+		require.Equal(t, "mapped-model", upstream.PostForm.Get("model"))
+		convertAndReplay(t, c, "updated prompt")
 	})
 }

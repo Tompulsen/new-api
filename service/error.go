@@ -94,6 +94,9 @@ func EmbeddedUpstreamError(body []byte) *types.NewAPIError {
 		return nil
 	}
 	detail := ojson.GetBytesNoCopy(body, "error")
+	if !HasEmbeddedError(detail) {
+		return nil
+	}
 	err := EmbeddedUpstreamErrorFields(detail, ojson.GetBytesNoCopy(body, "status_code"), ojson.GetBytesNoCopy(body, "status"))
 	if err != nil {
 		err.UpstreamBody = string(body)

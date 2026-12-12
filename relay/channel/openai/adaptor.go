@@ -577,6 +577,21 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 				}
 			}
 
+			// Grow from the parsed file sizes, not the caller's Content-Length.
+			// Keep the replayable buffer and the existing field/model rewrite.
+			var fileBytes int64
+			for _, file := range imageFiles {
+				fileBytes += file.Size
+			}
+			for _, name := range []string{"mask", "markup"} {
+				if files := mf.File[name]; len(files) != 0 {
+					fileBytes += files[0].Size
+				}
+			}
+			if fileBytes >= 64<<10 {
+				requestBody.Grow(int(min(fileBytes, 128<<20)) + 4096)
+			}
+
 			// Process all image files
 			for i, fileHeader := range imageFiles {
 				file, err := fileHeader.Open()

@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -24,12 +27,32 @@ import (
 func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
-	responseBody, err := io.ReadAll(resp.Body)
+	var responseBody []byte
+	var err error
+	// Leave room for ReadFrom's last EOF probe. Cap the initial allocation
+	// even if a provider advertises a larger or inaccurate response length.
+	if resp.ContentLength >= 64<<10 {
+		var buffer bytes.Buffer
+		buffer.Grow(int(min(resp.ContentLength, 16<<20)) + bytes.MinRead)
+		_, err = buffer.ReadFrom(resp.Body)
+		responseBody = buffer.Bytes()
+	} else {
+		responseBody, err = io.ReadAll(resp.Body)
+	}
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	var usageResp dto.SimpleResponse
+	if timing := info.ImageTiming; timing != nil {
+		timing.BodyMS = common.GetPointer(time.Since(info.StartTime).Milliseconds())
+		timing.BodyBytes = len(responseBody)
+	}
+
+	var usageResp struct {
+		Usage   dto.Usage       `json:"usage"`
+		Error   any             `json:"error"`
+		Timings json.RawMessage `json:"timings"`
+	}
 	err = common.Unmarshal(responseBody, &usageResp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -44,11 +67,32 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 
-	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
-
 	normalizeOpenAIUsage(&usageResp.Usage)
-	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	if info.ChannelType == constant.ChannelTypeOpenAI {
+		// Only the optional llama.cpp timing fragment needs decoding. An
+		// incompatible extension must not reject an otherwise valid image.
+		if usageResp.Usage.PromptTokensDetails.CachedTokens == 0 && len(usageResp.Timings) > 0 {
+			var timings struct {
+				CachedTokens int `json:"cache_n"`
+			}
+			if common.Unmarshal(usageResp.Timings, &timings) == nil {
+				usageResp.Usage.PromptTokensDetails.CachedTokens = timings.CachedTokens
+			}
+		}
+	} else {
+		applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	}
+
+	if timing := info.ImageTiming; timing != nil {
+		timing.VerifiedMS = common.GetPointer(time.Since(info.StartTime).Milliseconds())
+		// Like JSON-as-SSE, frt marks the first response ready for output,
+		// independently of when the upstream returned its headers.
+		info.SetFirstResponseTime()
+	}
+	service.IOCopyBytesGracefully(c, resp, responseBody)
+	if timing := info.ImageTiming; timing != nil {
+		timing.WriteMS = common.GetPointer(time.Since(info.StartTime).Milliseconds())
+	}
 	return &usageResp.Usage, nil
 }
 

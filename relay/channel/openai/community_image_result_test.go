@@ -71,6 +71,20 @@ func TestCommunityImageResultValidation(t *testing.T) {
 	}
 }
 
+func TestCommunityInlineImageValidatesAcrossBlocks(t *testing.T) {
+	prefix := []byte("\x89PNG\r\n\x1a\n")
+	for _, length := range []int{12287, 12288, 12289, 24578} {
+		image := make([]byte, length)
+		copy(image, prefix)
+		encoded := base64.StdEncoding.EncodeToString(image)
+		require.True(t, validCommunityInlineImage(encoded))
+		assert.False(t, validCommunityInlineImage(encoded[:len(encoded)-1]+"!"))
+		assert.False(t, validCommunityInlineImage(encoded[:16]+"\r\n\r\n"+encoded[16:]))
+	}
+	first := base64.StdEncoding.EncodeToString(append(prefix, make([]byte, 12287-len(prefix))...))
+	assert.False(t, validCommunityInlineImage(first+"AAAA"), "padding in an intermediate block")
+}
+
 func TestCommunityImageResultDoesNotTrustCallerHeaders(t *testing.T) {
 	ctx, recorder, response, info := newImageTestContext(t, `{"data":[{"url":"http://127.0.0.1/a"}]}`, "application/json", false)
 	ctx.Request.Header.Set("X-Community-User", "3530")
