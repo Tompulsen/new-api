@@ -616,10 +616,8 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		if err == nil && int64(len(body)) > replyLimit {
 			err = fmt.Errorf("task submit response exceeds size limit")
 		}
-		responseBody = string(body)
-		var decoded any
-		if err == nil && common.Unmarshal(body, &decoded) == nil {
-			responseBody = decoded
+		if err == nil {
+			responseBody = pluginResponseBody(body)
 		}
 	}
 	if err != nil {
@@ -767,10 +765,27 @@ func (a *TaskAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, 
 }
 
 func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	return a.fetchTask(context.Background(), baseURL, key, task, proxy, false)
+}
+
+func (a *TaskAdaptor) supportsImageObservation() bool {
+	return a.plugin != nil && a.plugin.Meta.Key == "async-image" && pluginruntime.DefaultRegistry.IsFactoryPlugin(a.plugin)
+}
+
+// Only the embedded image driver supports an extra, read-only status check.
+// Reject same-key overrides before looking up credentials or running any hook.
+func (a *TaskAdaptor) FetchTaskContext(pollCtx context.Context, baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	if !a.supportsImageObservation() {
+		return nil, errors.New("plugin does not support image observation")
+	}
+	return a.fetchTask(pollCtx, baseURL, key, task, proxy, true)
+}
+
+func (a *TaskAdaptor) fetchTask(pollCtx context.Context, baseURL, key string, task *model.Task, proxy string, observed bool) (*http.Response, error) {
 	if task != nil && task.PrivateData.Key != "" {
 		key = task.PrivateData.Key
 	}
-	key, err := a.taskCredentialLine(context.Background(), key, task)
+	key, err := a.taskCredentialLine(pollCtx, key, task)
 	if err != nil {
 		return nil, err
 	}
@@ -779,11 +794,18 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy str
 	if err != nil {
 		return nil, err
 	}
-	descriptor, err := a.plugin.CallRequestDescriptor(pluginruntime.WithFetcher(context.Background(), a.hookFetcher(baseURL, proxy)), "buildQueryRequest", ctx)
+	hookCtx := pollCtx
+	if !observed {
+		hookCtx = pluginruntime.WithFetcher(pollCtx, a.hookFetcher(baseURL, proxy))
+	}
+	descriptor, err := a.plugin.CallRequestDescriptor(hookCtx, "buildQueryRequest", ctx)
 	if err != nil {
 		return nil, err
 	}
-	return a.doFetchDescriptor(context.Background(), baseURL, key, proxy, descriptor)
+	if observed && (descriptor.Method != http.MethodGet || descriptor.Body != nil) {
+		return nil, errors.New("image observation requires a bodyless GET")
+	}
+	return a.doFetchDescriptor(pollCtx, baseURL, key, proxy, descriptor)
 }
 
 // hookFetcher sends a driver hook's utils.fetch requests to the hosts its
@@ -831,7 +853,7 @@ func (a *TaskAdaptor) doFetchDescriptor(ctx context.Context, baseURL, key, proxy
 	if err := channel.ApplyHeaderOverride(a.headerOverrideInfo(overrideKey(key, credential)), nil, req); err != nil {
 		return nil, err
 	}
-	if err := a.signTaskRequest(context.Background(), a.channelType(), baseURL, key, credential, method, req.URL, req.Header, bodySHA256(body)); err != nil {
+	if err := a.signTaskRequest(ctx, a.channelType(), baseURL, key, credential, method, req.URL, req.Header, bodySHA256(body)); err != nil {
 		return nil, err
 	}
 	client, err := service.GetHttpClientWithProxySettings(proxy, a.channelSetting())
@@ -928,13 +950,19 @@ func (a *TaskAdaptor) doFetchDescriptor(ctx context.Context, baseURL, key, proxy
 	return resp, nil
 }
 
+// The hook consumes an immutable response. Only non-JSON replies need a
+// separate text representation; large inline images can share the input.
+func pluginResponseBody(body []byte) any {
+	var decoded any
+	if common.UnmarshalNoCopy(body, &decoded) == nil {
+		return decoded
+	}
+	return string(body)
+}
+
 func (a *TaskAdaptor) ParseBatchResult(tasks []*model.Task, resp *http.Response, body []byte) (map[string]*service.BatchTaskResult, error) {
 	started := time.Now()
-	input := any(string(body))
-	var decoded any
-	if common.Unmarshal(body, &decoded) == nil {
-		input = decoded
-	}
+	input := pluginResponseBody(body)
 	key, baseURL, proxy := a.queryCredentials()
 	taskContexts := make([]map[string]any, 0, len(tasks))
 	for _, task := range tasks {
@@ -1007,12 +1035,19 @@ func (a *TaskAdaptor) ParseBatchResult(tasks []*model.Task, resp *http.Response,
 }
 
 func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
-	started := time.Now()
-	input := any(string(body))
-	var decoded any
-	if common.Unmarshal(body, &decoded) == nil {
-		input = decoded
+	return a.parseTaskResult(context.Background(), task, resp, body, false)
+}
+
+func (a *TaskAdaptor) ParseTaskResultContext(pollCtx context.Context, task *model.Task, resp *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
+	if !a.supportsImageObservation() {
+		return nil, errors.New("plugin does not support image observation")
 	}
+	return a.parseTaskResult(pollCtx, task, resp, body, true)
+}
+
+func (a *TaskAdaptor) parseTaskResult(pollCtx context.Context, task *model.Task, resp *http.Response, body []byte, observed bool) (*relaycommon.TaskInfo, error) {
+	started := time.Now()
+	input := pluginResponseBody(body)
 	key, baseURL, proxy := a.queryCredentials()
 	if task != nil && task.PrivateData.Key != "" {
 		key = task.PrivateData.Key
@@ -1021,7 +1056,11 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := a.plugin.CallParseTaskResult(pluginruntime.WithFetcher(context.Background(), a.hookFetcher(baseURL, proxy)), ctx, input, pluginkit.HookHTTPResponse(resp))
+	hookCtx := pollCtx
+	if !observed {
+		hookCtx = pluginruntime.WithFetcher(pollCtx, a.hookFetcher(baseURL, proxy))
+	}
+	parsed, err := a.plugin.CallParseTaskResult(hookCtx, ctx, input, pluginkit.HookHTTPResponse(resp))
 	if err != nil {
 		var invalid *pluginruntime.ResultError
 		if errors.As(err, &invalid) {
@@ -1051,8 +1090,8 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 	}
 	// The raw polling response only exists at this boundary. Capture upstream
 	// units here so the host settlement path can consume them from TaskInfo.
-	if a.hasHook(context.Background(), "extractUsageOnComplete") {
-		facts, rejected, hookErr := a.callCompletionUsage(context.Background(), ctx, jsonValue(result), input)
+	if a.hasHook(pollCtx, "extractUsageOnComplete") {
+		facts, rejected, hookErr := a.callCompletionUsage(pollCtx, ctx, jsonValue(result), input)
 		if hookErr == nil && rejected == nil {
 			upstreamModel, _ := ctx["upstreamModel"].(string)
 			originModel, _ := ctx["model"].(string)
@@ -1063,7 +1102,7 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 		completed := *task
 		completed.Data = body
 		completed.Status = model.TaskStatusSuccess
-		a.completeVideoUsage(context.Background(), &completed, result)
+		a.completeVideoUsage(pollCtx, &completed, result)
 	}
 	taskStatus := model.TaskStatus(result.Status)
 	logger.LogDebug(

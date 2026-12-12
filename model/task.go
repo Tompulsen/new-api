@@ -496,6 +496,29 @@ func GetByTaskId(userId int, taskId string) (*Task, bool, error) {
 	return task, exist, err
 }
 
+// GetTaskStatusByTaskId projects a read-only status response. Only errors need
+// diagnostics and only unfinished tasks need execution data to request a poll.
+func GetTaskStatusByTaskId(ctx context.Context, userId int, taskId string, platform constant.TaskPlatform) (*Task, bool, error) {
+	if taskId == "" {
+		return nil, false, nil
+	}
+	query := DB.WithContext(ctx).Where("user_id = ? AND task_id = ?", userId, taskId)
+	if platform != "" {
+		query = query.Where("platform = ?", platform)
+	}
+	var task Task
+	err := query.Select(`id, created_at, task_id, platform, user_id, channel_id, status, submit_time, finish_time, progress,
+		CASE WHEN status = ? THEN fail_reason END AS fail_reason,
+		CASE WHEN status = ? THEN data END AS data,
+		CASE WHEN status NOT IN (?, ?) THEN private_data END AS private_data`,
+		TaskStatusFailure, TaskStatusFailure, TaskStatusFailure, TaskStatusSuccess).First(&task).Error
+	exists, err := RecordExist(err)
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	return &task, true, nil
+}
+
 func GetByTaskIdsForPlatforms(userID int, platforms []constant.TaskPlatform, taskIDs []string) ([]*Task, error) {
 	if len(platforms) == 0 || len(taskIDs) == 0 {
 		return nil, nil

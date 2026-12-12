@@ -69,6 +69,11 @@ func PublicTaskVideo(c *gin.Context, task *model.Task) *kitdto.OpenAIVideo {
 // PublicTaskData projects errors embedded in non-failed task snapshots. A batch
 // may finish successfully after delivering some images and rejecting others.
 func PublicTaskData(c *gin.Context, data json.RawMessage) json.RawMessage {
+	// An escaped key may spell "error" without a literal match. In that case
+	// keep the full projection, just as for batches with a literal error key.
+	if !bytes.Contains(data, []byte(`"error"`)) && bytes.IndexByte(data, '\\') < 0 {
+		return data
+	}
 	projected := data
 	if detail := gjson.GetBytes(data, "error"); detail.Type != gjson.Null {
 		projected = PublicRelayEvent(c, "", data)
@@ -81,8 +86,8 @@ func PublicTaskData(c *gin.Context, data json.RawMessage) json.RawMessage {
 	var batch []json.RawMessage
 	var encodeErr error
 	items.ForEach(func(index, item gjson.Result) bool {
-		value := []byte(item.Raw)
 		if item.Get("error").Type != gjson.Null {
+			value := []byte(item.Raw)
 			public := PublicRelayEvent(c, "", value)
 			if !bytes.Equal(public, value) {
 				if failed {

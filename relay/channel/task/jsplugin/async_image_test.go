@@ -1,11 +1,14 @@
 package jsplugin
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -19,6 +22,92 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestObservedImageRejectsPluginOverrideBeforeHooks(t *testing.T) {
+	source, err := plugins.Source("async-image")
+	require.NoError(t, err)
+	source = strings.Replace(source, "export function buildQueryRequest(ctx) {", `export function buildQueryRequest(ctx) {
+	  utils.fetch({url: ctx.baseUrl + "/probe"});
+	  return {url: ctx.baseUrl + "/query", method: "POST"};`, 1)
+	source = strings.Replace(source, "export function parseTaskResult(ctx, body) {", `export function parseTaskResult(ctx, body) {
+	  utils.fetch({url: ctx.baseUrl + "/probe"});`, 1)
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{Key: "async-image"})
+	require.NoError(t, err)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"status":"queued"}`))
+	}))
+	defer upstream.Close()
+	worker := New(plugin)
+	worker.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin, ChannelBaseUrl: upstream.URL}})
+	task := &model.Task{TaskID: "image", Platform: "async-image"}
+	resp, err := worker.FetchTaskContext(t.Context(), upstream.URL, "test-key", task, "")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	assert.Error(t, err)
+	_, err = worker.ParseTaskResultContext(t.Context(), task, &http.Response{StatusCode: http.StatusOK}, []byte(`{"status":"queued"}`))
+	assert.Error(t, err)
+	assert.Zero(t, calls.Load(), "extra reads must not run override hooks")
+	resp, err = worker.FetchTask(upstream.URL, "test-key", task, "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.MethodPost, resp.Request.Method)
+	assert.EqualValues(t, 2, calls.Load(), "the scheduled poll retains its query and hook")
+}
+
+func TestAsyncImageQueryCancellationReachesUpstream(t *testing.T) {
+	plugin, ok := pluginruntime.DefaultRegistry.Get("async-image")
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	disconnected := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		select {
+		case <-r.Context().Done():
+			close(disconnected)
+		case <-time.After(2 * time.Second):
+			http.Error(w, "not canceled", http.StatusGatewayTimeout)
+		}
+	}))
+	defer upstream.Close()
+	worker := New(plugin)
+	worker.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin, ChannelBaseUrl: upstream.URL}})
+	task := &model.Task{TaskID: "task-public", Platform: "async-image", PrivateData: model.TaskPrivateData{UpstreamTaskID: "up-original"}}
+	task.PrivateData.PluginState = []byte(`{"config":{"query_path":"/v1/tasks/{task_id}"}}`)
+	resp, err := worker.FetchTaskContext(ctx, upstream.URL, "test-key", task, "")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream HTTP request remained open after cancellation")
+	}
+}
+
+func BenchmarkImageResultParsing(b *testing.B) {
+	source, err := plugins.Source("async-image")
+	require.NoError(b, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "async-image"})
+	require.NoError(b, err)
+	task := &model.Task{TaskID: "image-bench", Platform: "async-image"}
+	task.PrivateData.PluginState, err = common.Marshal(map[string]any{"config": common.RawMessage(plugin.ChannelConfigFor(nil))})
+	require.NoError(b, err)
+	worker := New(plugin)
+	worker.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin}})
+	body := []byte(`{"status":"completed","result":{"data":[{"url":"https://images.example/a.png","b64_json":"` + strings.Repeat("A", 4<<20) + `"}]}}`)
+	resp := &http.Response{StatusCode: http.StatusOK}
+	for b.Loop() {
+		result, err := worker.ParseTaskResult(task, resp, body)
+		if err != nil || result.Status != model.TaskStatusSuccess {
+			b.Fatalf("image result: %v", err)
+		}
+	}
+}
 
 func TestAsyncImageConfigurableTaskContract(t *testing.T) {
 	source, err := plugins.Source("async-image")

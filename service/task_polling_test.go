@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +30,7 @@ type taskPollingFetchAdaptor struct {
 	initInfo     *relaycommon.RelayInfo
 	taskIDs      []string
 	fetched      chan string
+	failedTaskID string
 	blockTaskID  string
 	blockStarted chan struct{}
 	releaseBlock chan struct{}
@@ -64,6 +68,12 @@ func (a *taskPollingFetchAdaptor) Init(info *relaycommon.RelayInfo) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.initInfo = info
+}
+func (a *taskPollingFetchAdaptor) FetchTaskContext(_ context.Context, baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	return a.FetchTask(baseURL, key, task, proxy)
+}
+func (a *taskPollingFetchAdaptor) ParseTaskResultContext(_ context.Context, task *model.Task, resp *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
+	return a.ParseTaskResult(task, resp, body)
 }
 func (a *taskPollingFetchAdaptor) initChannelMeta() *relaycommon.ChannelMeta {
 	a.mu.Lock()
@@ -105,6 +115,10 @@ func (a *taskPollingFetchAdaptor) FetchTask(_ string, _ string, task *model.Task
 			Status:   model.TaskStatusInProgress,
 			Progress: "30%",
 		},
+	}
+	if taskID != "" && taskID == a.failedTaskID {
+		response.Data.Status = model.TaskStatusFailure
+		response.Data.FailReason = "image generation failed"
 	}
 	responseBody, err := common.Marshal(response)
 	if err != nil {
@@ -893,11 +907,21 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 }
 
 type scriptedPollingAdaptor struct {
-	statusCode int
-	body       []byte
-	fetchErr   error
-	parse      *relaycommon.TaskInfo
-	parseErr   error
+	statusCode   int
+	body         []byte
+	fetchErr     error
+	parse        *relaycommon.TaskInfo
+	parseErr     error
+	fetchContext context.Context
+	retryAfter   string
+}
+
+func (a *scriptedPollingAdaptor) FetchTaskContext(ctx context.Context, baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	a.fetchContext = ctx
+	return a.FetchTask(baseURL, key, task, proxy)
+}
+func (a *scriptedPollingAdaptor) ParseTaskResultContext(_ context.Context, task *model.Task, resp *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
+	return a.ParseTaskResult(task, resp, body)
 }
 
 func (a *scriptedPollingAdaptor) Init(*relaycommon.RelayInfo) {}
@@ -913,7 +937,7 @@ func (a *scriptedPollingAdaptor) FetchTask(string, string, *model.Task, string) 
 	if body == nil {
 		body = []byte(`{}`)
 	}
-	return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	return &http.Response{StatusCode: code, Header: http.Header{"Retry-After": []string{a.retryAfter}}, Body: io.NopCloser(bytes.NewReader(body))}, nil
 }
 func (a *scriptedPollingAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
 	if a.parseErr != nil {
@@ -926,6 +950,322 @@ func (a *scriptedPollingAdaptor) ParseTaskResult(*model.Task, *http.Response, []
 }
 func (a *scriptedPollingAdaptor) AdjustBillingOnComplete(*model.Task, *relaycommon.TaskInfo) int {
 	return 0
+}
+
+type imageResponseProbe struct {
+	scriptedPollingAdaptor
+	reader *bytes.Reader
+	length int64
+	parsed int
+}
+
+func (a *imageResponseProbe) FetchTaskContext(context.Context, string, string, *model.Task, string) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, ContentLength: a.length, Body: io.NopCloser(a.reader)}, nil
+}
+
+func (a *imageResponseProbe) ParseTaskResultContext(context.Context, *model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
+	a.parsed++
+	return &relaycommon.TaskInfo{Status: model.TaskStatusInProgress}, nil
+}
+
+func TestObservedImageResponseLimit(t *testing.T) {
+	const limit = 8 << 20
+	data := bytes.Repeat([]byte(" "), limit+1024)
+	copy(data, "{}")
+	for _, tc := range []struct {
+		name               string
+		length             int64
+		size, read, parsed int
+	}{
+		{"declared oversize", int64(len(data)), len(data), 0, 0},
+		{"unknown length", -1, len(data), limit + 1, 0},
+		{"exact limit", limit, limit, limit, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &imageResponseProbe{length: tc.length, reader: bytes.NewReader(data[:tc.size])}
+			task := &model.Task{Status: model.TaskStatusInProgress}
+			require.NoError(t, pollSingleTask(t.Context(), probe, &model.Channel{}, task, true))
+			assert.Equal(t, tc.read, tc.size-probe.reader.Len())
+			assert.Equal(t, tc.parsed, probe.parsed)
+			assert.EqualValues(t, model.TaskStatusInProgress, task.Status)
+			assert.Zero(t, task.PrivateData.PollFailures)
+		})
+	}
+}
+
+func TestObservedImageTaskRefresh(t *testing.T) {
+	truncate(t)
+	oldFactory, oldUpdate, oldRedis := GetTaskAdaptorFunc, constant.UpdateTask, common.RedisEnabled
+	t.Cleanup(func() {
+		GetTaskAdaptorFunc, constant.UpdateTask, common.RedisEnabled = oldFactory, oldUpdate, oldRedis
+	})
+	constant.UpdateTask, common.RedisEnabled = true, false
+	ch := &model.Channel{Id: 292, Type: constant.ChannelTypeKling, Name: "image", Key: "test", Status: common.ChannelStatusEnabled}
+	ch.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: []byte(`{"image_async_enabled":true}`)})
+	require.NoError(t, model.DB.Create(ch).Error)
+	create := func(id, path string) *model.Task {
+		task := seedPollingTask(t, ch.Id, id, "up-"+id)
+		task.Action = "generate_image"
+		task.PrivateData.Execution = &model.TaskExecutionSnapshot{
+			RequestPath: path,
+			TaskPlugin:  &model.TaskPluginSnapshot{Key: string(task.Platform)},
+		}
+		require.NoError(t, model.DB.Save(task).Error)
+		return task
+	}
+	fetch := &taskPollingFetchAdaptor{}
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return struct{ TaskPollingAdaptor }{fetch} }
+	legacy := create("legacy-image", "/v1/images/generations")
+	assert.Same(t, legacy, RefreshObservedImageTask(t.Context(), legacy))
+	assert.Empty(t, fetch.fetchedTaskIDs())
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return fetch }
+	video := create("observed-video", "/v1/videos")
+	assert.Same(t, video, RefreshObservedImageTask(t.Context(), video))
+	assert.Empty(t, fetch.fetchedTaskIDs())
+	image := create("observed-image", "/v1/images/generations")
+	for range 2 {
+		assert.Same(t, image, RefreshObservedImageTask(t.Context(), image))
+	}
+	assert.Equal(t, []string{"up-observed-image"}, fetch.fetchedTaskIDs())
+
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+		return &scriptedPollingAdaptor{parse: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Url: "https://example.com/result.png"}}
+	}
+	edit := create("observed-edit", "/v1/images/edits")
+	result := RefreshObservedImageTask(t.Context(), edit)
+	assert.EqualValues(t, model.TaskStatusSuccess, result.Status)
+	assert.EqualValues(t, model.TaskStatusInProgress, edit.Status)
+	stored, exists, err := model.GetByTaskId(edit.UserId, edit.TaskID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	assert.EqualValues(t, model.TaskStatusSuccess, stored.Status)
+
+	first := create("first", "/v1/images/edits")
+	second := create("second", "/v1/images/edits")
+	overflow := create("overflow", "/v1/images/edits")
+	blocked := []*taskPollingFetchAdaptor{
+		{blockTaskID: "up-first", blockStarted: make(chan struct{}), releaseBlock: make(chan struct{})},
+		{blockTaskID: "up-second", blockStarted: make(chan struct{}), releaseBlock: make(chan struct{})},
+	}
+	var calls int
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+		calls++
+		if calls <= len(blocked) {
+			return blocked[calls-1]
+		}
+		return fetch
+	}
+	var readers sync.WaitGroup
+	for i, target := range []*model.Task{first, second} {
+		readers.Go(func() { RefreshObservedImageTask(t.Context(), target) })
+		select {
+		case <-blocked[i].blockStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("image refresh did not start")
+		}
+	}
+	assert.Same(t, first, RefreshObservedImageTask(t.Context(), first))
+	assert.Same(t, overflow, RefreshObservedImageTask(t.Context(), overflow))
+	worker := &taskPollingFetchAdaptor{}
+	assert.ErrorIs(t, updateVideoSingleTask(t.Context(), worker, ch, "up-first", map[string]*model.Task{"up-first": first}, false), errImageObservationBusy)
+	assert.Empty(t, worker.fetchedTaskIDs(), "scheduled fetch must not overlap an observed fetch")
+	for _, adaptor := range blocked {
+		close(adaptor.releaseBlock)
+	}
+	readers.Wait()
+	assert.Equal(t, 2, calls)
+
+	server := miniredis.RunT(t)
+	previousClient := common.RDB
+	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RedisEnabled = true
+	t.Cleanup(func() {
+		common.RDB.Close()
+		common.RDB = previousClient
+		observedImages.mu.Lock()
+		delete(observedImages.backoff, ch.Id)
+		observedImages.mu.Unlock()
+	})
+	busy := create("observed-busy", "/v1/images/edits")
+	lock := fmt.Sprintf("image_task_poll:%d", busy.ID)
+	require.NoError(t, server.Set(lock, "other-worker"))
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return worker }
+	assert.Same(t, busy, RefreshObservedImageTask(t.Context(), busy))
+	busyTasks := map[string]*model.Task{"up-observed-busy": busy}
+	assert.NoError(t, updateVideoSingleTask(t.Context(), worker, ch, "up-observed-busy", busyTasks, false))
+	require.NoError(t, server.Set(lock, imageObserverPrefix+"remote"))
+	assert.ErrorIs(t, updateVideoSingleTask(t.Context(), worker, ch, "up-observed-busy", busyTasks, false), errImageObservationBusy)
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", busy.ID).Update("status", model.TaskStatusSuccess).Error)
+	require.True(t, server.Del(lock))
+	assert.NoError(t, updateVideoSingleTask(t.Context(), worker, ch, "up-observed-busy", busyTasks, true))
+	assert.Empty(t, worker.fetchedTaskIDs())
+	limited := create("observed-limited", "/v1/images/edits")
+	throttle := &scriptedPollingAdaptor{statusCode: http.StatusTooManyRequests, retryAfter: "92"}
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return throttle }
+	before := time.Now()
+	assert.Same(t, limited, RefreshObservedImageTask(t.Context(), limited))
+	if assert.NotNil(t, throttle.fetchContext) {
+		deadline, ok := throttle.fetchContext.Deadline()
+		assert.True(t, ok)
+		assert.WithinDuration(t, before.Add(15*time.Second), deadline, time.Second)
+	}
+	stored, exists, err = model.GetByTaskId(limited.UserId, limited.TaskID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	assert.Zero(t, stored.PrivateData.PollFailures)
+	assert.EqualValues(t, model.TaskStatusInProgress, stored.Status)
+	assert.Equal(t, 92*time.Second, server.TTL("image_task_backoff:292"))
+	deferImageRefresh(ch.Id, "19")
+	assert.Equal(t, 92*time.Second, server.TTL("image_task_backoff:292"))
+	next := create("observed-next", "/v1/images/generations")
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return worker }
+	assert.Same(t, next, RefreshObservedImageTask(t.Context(), next))
+	assert.Empty(t, worker.fetchedTaskIDs(), "429 should throttle other tasks on the same channel")
+	observedImages.mu.Lock()
+	delete(observedImages.backoff, ch.Id)
+	observedImages.mu.Unlock()
+	assert.Same(t, next, RefreshObservedImageTask(t.Context(), next))
+	assert.Empty(t, worker.fetchedTaskIDs(), "another process must honor the shared backoff")
+	now := time.Now().UTC().Truncate(time.Second)
+	assert.Equal(t, time.Minute, imageRetryDelay(now.Add(time.Minute).Format(http.TimeFormat), now))
+	assert.Equal(t, 30*time.Second, imageRetryDelay("", now))
+}
+
+func TestScheduledImagePollCatchesUpAfterObservation(t *testing.T) {
+	truncate(t)
+	oldFactory, oldRedis := GetTaskAdaptorFunc, common.RedisEnabled
+	t.Cleanup(func() { GetTaskAdaptorFunc, common.RedisEnabled = oldFactory, oldRedis })
+	common.RedisEnabled = false
+	const id, initial, charge = 594, 10_000, 4_000
+	seedUser(t, id, initial)
+	seedToken(t, id, id, "sk-image-catchup", initial)
+	ch := &model.Channel{Id: id, Type: constant.ChannelTypeKling, Name: "image", Key: "test", Status: common.ChannelStatusEnabled}
+	ch.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: []byte(`{"image_async_enabled":true}`), DisableTaskPollingSleep: true})
+	require.NoError(t, model.DB.Create(ch).Error)
+	task := makeTask(id, id, charge, id, BillingSourceWallet, 0)
+	task.TaskID, task.Platform, task.PrivateData.UpstreamTaskID = "image", "kling", "up-image"
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{
+		RequestPath: "/v1/images/generations", TaskPlugin: &model.TaskPluginSnapshot{Key: string(task.Platform)},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	next := seedPollingTask(t, id, "next", "up-next")
+	observer := &taskPollingFetchAdaptor{
+		failedTaskID: "up-image", blockTaskID: "up-image", blockStarted: make(chan struct{}), releaseBlock: make(chan struct{}),
+	}
+	worker := &taskPollingFetchAdaptor{failedTaskID: "up-image", fetched: make(chan string, 2)}
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return observer }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	var wg sync.WaitGroup
+	release := sync.OnceFunc(func() { close(observer.releaseBlock) })
+	defer func() { cancel(); release(); wg.Wait() }()
+	wg.Go(func() { refreshImageTask(task) })
+	select {
+	case <-observer.blockStarted:
+	case <-ctx.Done():
+		t.Fatal("image observation did not start")
+	}
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return worker }
+	done := make(chan error, 1)
+	wg.Go(func() {
+		done <- updateVideoTasks(ctx, task.Platform, id, []string{"up-image", "up-next"}, map[string]*model.Task{"up-image": task, "up-next": next})
+	})
+	select {
+	case first := <-worker.fetched:
+		require.Equal(t, "up-next", first, "a busy image must not stall its channel")
+	case <-ctx.Done():
+		t.Fatal("scheduled worker stalled")
+	}
+	release()
+	require.NoError(t, <-done)
+	require.Equal(t, []string{"up-next", "up-image"}, worker.fetchedTaskIDs())
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, stored.Status)
+	assert.Zero(t, stored.Quota)
+	assert.Equal(t, initial+charge, getUserQuota(t, id))
+	assert.Equal(t, initial+charge, getTokenRemainQuota(t, id))
+	assert.EqualValues(t, 1, countLogs(t))
+	assert.Equal(t, model.LogTypeRefund, getLastLog(t).Type)
+}
+
+func TestMissingPollingChannelDoesNotOverwriteCompletedTask(t *testing.T) {
+	truncate(t)
+	for _, batch := range []bool{false, true} {
+		id := "poll-missing-channel"
+		if batch {
+			id += "-batch"
+		}
+		task := seedPollingTask(t, 41005, id, "up-"+id)
+		require.NoError(t, model.DB.Model(task).UpdateColumn("status", model.TaskStatusSuccess).Error)
+		task.Status = model.TaskStatusInProgress
+		tasks := map[string]*model.Task{"up-" + id: task}
+		if batch {
+			_ = updateBatchTasks(t.Context(), &batchPollingAdaptor{}, task.ChannelId, []string{"up-" + id}, tasks)
+		} else {
+			_ = updateVideoTasks(t.Context(), task.Platform, task.ChannelId, []string{"up-" + id}, tasks)
+		}
+		var current model.Task
+		require.NoError(t, model.DB.First(&current, task.ID).Error)
+		assert.EqualValues(t, model.TaskStatusSuccess, current.Status)
+	}
+}
+
+func BenchmarkImageResultObservation(b *testing.B) {
+	task := &model.Task{TaskID: "bench-image", Platform: "async-image", UserId: 7, Status: model.TaskStatusSuccess,
+		Data: []byte(`{"data":[{"b64_json":"` + strings.Repeat("A", 4<<20) + `"}]}`)}
+	require.NoError(b, model.DB.Create(task).Error)
+	b.Cleanup(func() { model.DB.Delete(task) })
+	b.Run("Status", func(b *testing.B) {
+		for b.Loop() {
+			result, exists, err := model.GetTaskStatusByTaskId(b.Context(), task.UserId, task.TaskID, "")
+			if err != nil || !exists || result.Status != model.TaskStatusSuccess {
+				b.Fatalf("status lookup: %v", err)
+			}
+		}
+	})
+	b.Run("PublicView", func(b *testing.B) {
+		for b.Loop() {
+			result, err := BuildTaskPluginView(task)
+			if err != nil || result.Data == nil {
+				b.Fatalf("task view: %v", err)
+			}
+		}
+	})
+}
+
+func TestImageStatusProjection(t *testing.T) {
+	truncate(t)
+	task := seedPollingTask(t, 991, "image-status", "upstream")
+	task.Data = []byte(`{"error":{"status_code":429}}`)
+	task.FailReason = "private diagnostics"
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{RequestPath: "/v1/images/edits", TaskPlugin: &model.TaskPluginSnapshot{Key: string(task.Platform)}}
+	for _, status := range []model.TaskStatus{model.TaskStatusInProgress, model.TaskStatusFailure, model.TaskStatusSuccess} {
+		task.Status = status
+		require.NoError(t, model.DB.Save(task).Error)
+		summary, exists, err := model.GetTaskStatusByTaskId(t.Context(), task.UserId, task.TaskID, task.Platform)
+		require.NoError(t, err)
+		require.True(t, exists)
+		assert.Equal(t, status, summary.Status)
+		assert.Equal(t, task.ID, summary.ID)
+		assert.Equal(t, task.Progress, summary.Progress)
+		assert.Equal(t, task.CreatedAt, summary.CreatedAt)
+		assert.Equal(t, status == model.TaskStatusInProgress, imageTaskSnapshot(summary))
+		if status == model.TaskStatusFailure {
+			assert.Equal(t, task.Data, summary.Data)
+			assert.Equal(t, task.FailReason, summary.FailReason)
+		} else {
+			assert.Empty(t, summary.Data)
+			assert.Empty(t, summary.FailReason)
+		}
+	}
+	for _, lookup := range []struct {
+		user     int
+		platform constant.TaskPlatform
+	}{{task.UserId + 1, ""}, {task.UserId, "other"}} {
+		_, exists, err := model.GetTaskStatusByTaskId(t.Context(), lookup.user, task.TaskID, lookup.platform)
+		require.NoError(t, err)
+		assert.False(t, exists)
+	}
 }
 
 type scriptedBatchPollingAdaptor struct {
@@ -1058,7 +1398,7 @@ func TestUpdateVideoSingleTaskPollClassification(t *testing.T) {
 			adaptor := &scriptedPollingAdaptor{statusCode: testCase.statusCode, fetchErr: testCase.fetchErr, parse: testCase.parse, parseErr: testCase.parseErr}
 			require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
 				task.GetUpstreamTaskID(): task,
-			}))
+			}, false))
 
 			var persisted model.Task
 			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
@@ -1195,7 +1535,7 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 		adaptor := &scriptedPollingAdaptor{parse: &relaycommon.TaskInfo{Status: string(status), Url: "https://cdn.example.com/v.mp4"}}
 		require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
 			task.GetUpstreamTaskID(): task,
-		}))
+		}, false))
 	}
 
 	task := newTask("report_once", true)
