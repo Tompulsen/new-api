@@ -336,6 +336,10 @@ func WithOpenAIError(openAIError OpenAIError, statusCode int, ops ...NewAPIError
 	if openAIError.Type == "" {
 		openAIError.Type = "upstream_error"
 	}
+	// Some providers use a numeric code (e.g. 451) and identify the block only by type.
+	if PublicErrorCode(openAIError.Type) == ErrorCodePromptBlocked && !strings.HasPrefix(code, "violation_fee.") {
+		code = string(ErrorCodePromptBlocked)
+	}
 	e := &NewAPIError{
 		RelayError: openAIError,
 		errorType:  ErrorTypeOpenAIError,
@@ -385,7 +389,7 @@ func IsSkipRetryError(err *NewAPIError) bool {
 		return false
 	}
 
-	return err.skipRetry
+	return err.skipRetry || PublicErrorCode(string(err.errorCode)) == ErrorCodePromptBlocked
 }
 
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {
