@@ -67,14 +67,24 @@ func (l *pluginProtocolObservationLimiter) acquire(
 	userID int,
 	tokenID int,
 ) (func(), error) {
+	if tokenID <= 0 {
+		return nil, fmt.Errorf("%w: token id must be positive", errInvalidPluginProtocolObservationIdentity)
+	}
+	return l.reserve(pluginKey, userID, tokenID)
+}
+
+func (l *pluginProtocolObservationLimiter) acquireCommunity(pluginKey string, userID int) (func(), error) {
+	// Negative keys are internal, disjoint from API tokens, and stable across account tickets.
+	return l.reserve(pluginKey, userID, -userID)
+}
+
+func (l *pluginProtocolObservationLimiter) reserve(pluginKey string, userID, tokenID int) (func(), error) {
 	pluginKey = strings.TrimSpace(pluginKey)
 	switch {
 	case pluginKey == "":
 		return nil, fmt.Errorf("%w: plugin key is required", errInvalidPluginProtocolObservationIdentity)
 	case userID <= 0:
 		return nil, fmt.Errorf("%w: user id must be positive", errInvalidPluginProtocolObservationIdentity)
-	case tokenID <= 0:
-		return nil, fmt.Errorf("%w: token id must be positive", errInvalidPluginProtocolObservationIdentity)
 	}
 
 	l.mu.Lock()

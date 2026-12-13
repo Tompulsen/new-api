@@ -90,6 +90,23 @@ func TestPluginProtocolObservationLimiterCaps(t *testing.T) {
 	})
 }
 
+func TestPluginProtocolObservationLimiterCommunityAccounts(t *testing.T) {
+	limiter := newPluginProtocolObservationLimiter(pluginProtocolObservationLimits{global: 4, perPlugin: 4, perUser: 2, perToken: 1})
+	first, err := limiter.acquireCommunity("chat", 17)
+	require.NoError(t, err)
+	defer first()
+	_, err = limiter.acquireCommunity("chat", 17)
+	assertLimitError(t, err, "token", 1)
+	second, err := limiter.acquireCommunity("chat", 18)
+	require.NoError(t, err)
+	defer second()
+	ordinary, err := limiter.acquire("chat", 17, 17)
+	require.NoError(t, err)
+	defer ordinary()
+	_, err = limiter.acquire("chat", 17, 19)
+	assertLimitError(t, err, "user", 2)
+}
+
 func TestPluginProtocolObservationLimiterRollsBackFailedAdmission(t *testing.T) {
 	t.Run("user failure", func(t *testing.T) {
 		limiter := newPluginProtocolObservationLimiter(pluginProtocolObservationLimits{

@@ -533,6 +533,10 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 
 func TokenAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if key, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ca1."); ok {
+			authenticateCommunityRelay(c, key)
+			return
+		}
 		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
 		// 检查path包含/v1/messages 或 /v1/models

@@ -3,10 +3,13 @@ package middleware
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -21,22 +25,31 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
 func setupDashboardAuthMiddlewareTest(t *testing.T) {
+	setupDashboardAuthDatabase(t, sqlite.Open(":memory:"))
+}
+
+func setupDashboardAuthDatabase(t *testing.T, driver gorm.Dialector) {
 	t.Helper()
 	previousDB := model.DB
 	previousLogDB := model.LOG_DB
 	previousType := common.MainDatabaseType()
 	previousRedis := common.RedisEnabled
 	previousSecret := common.SessionSecret
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	db, err := gorm.Open(driver, &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}))
 	model.DB = db
 	model.LOG_DB = db
-	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.SetMainDatabaseType(common.DatabaseType(driver.Name()))
 	common.RedisEnabled = false
 	common.SessionSecret = "middleware-auth-test-secret"
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -670,6 +683,229 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestCommunityAccountRelay(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { testCommunityAccountRelay(t, sqlite.Open(":memory:")) })
+	if dsn := os.Getenv("TEST_MYSQL_DSN"); dsn != "" {
+		t.Run("mysql", func(t *testing.T) { testCommunityAccountRelay(t, mysql.Open(dsn)) })
+	}
+	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
+		t.Run("postgres", func(t *testing.T) { testCommunityAccountRelay(t, postgres.Open(dsn)) })
+	}
+}
+
+func testCommunityAccountRelay(t *testing.T, driver gorm.Dialector) {
+	setupDashboardAuthDatabase(t, driver)
+	const issue = "/api/user/community-relay"
+	const body = `{"group":"default","model":"example","path":"/async-images/v1/tasks"}`
+	const submit = "/v1/images/generations"
+	const requestBody = `{"model":"example"}`
+	const client = "https://community.example"
+	key := strings.Repeat("a", 64)
+	t.Setenv("COMMUNITY_WALLET_CLIENT_ID", client)
+	t.Setenv("COMMUNITY_WALLET_SECRET", strings.Repeat("w", 32))
+	t.Setenv("COMMUNITY_ACCOUNT_RELAY_ENABLED", "true")
+	t.Setenv("UNIFIED_WALLET_ENABLED", "true")
+	t.Setenv("UNIFIED_WALLET_QUOTA_PER_CNY", "5000")
+	prev := common.CryptoSecret
+	common.CryptoSecret = strings.Repeat("k", 32)
+	t.Cleanup(func() { common.CryptoSecret = prev })
+	t.Setenv("CRYPTO_SECRET", common.CryptoSecret)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}, &model.Task{}))
+	require.NoError(t, model.MigrateUnifiedWallet(model.DB))
+	if driver.Name() != "sqlite" {
+		model.DB = model.DB.Begin()
+		require.NoError(t, model.DB.Error)
+		t.Cleanup(func() { assert.NoError(t, model.DB.Rollback().Error) })
+	}
+	user := createMiddlewarePATUser(t, "community-relay", "unrelated-pat")
+	require.NoError(t, model.DB.Model(user).Update("quota", 50).Error)
+	session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "example", ChannelId: 1, Enabled: true}).Error)
+	lot := model.UnifiedWalletLot{UserID: user.Id, Kind: model.WalletCharity, Reference: "test", InitialQuota: 100, RemainingQuota: 100, InitialPoints: 100}
+	require.NoError(t, model.DB.Create(&lot).Error)
+	walletID := model.WalletReference("community", client, fmt.Sprint(user.Id), key)
+	router := gin.New()
+	router.POST(issue, UserAuth(), CommunityWalletProof(), CommunityWalletOwner(), IssueCommunityRelay)
+	router.Use(CommunityWalletProof(), TokenAuth(), CommunityWalletOwner())
+	handler := func(c *gin.Context) {
+		assert.Equal(t, user.Id, c.GetInt("id"))
+		assert.Zero(t, c.GetInt("token_id"))
+		assert.Equal(t, "default", c.GetString("token_group"))
+		if c.Request.Method == http.MethodPost {
+			info := &relaycommon.RelayInfo{UserId: c.GetInt("id"), TokenId: c.GetInt("token_id"), TokenUnlimited: c.GetBool("token_unlimited_quota")}
+			info.UserSetting.BillingPreference = "subscription_only"
+			billing, apiErr := service.NewBillingSession(c, info, 125)
+			require.Nil(t, apiErr)
+			require.Equal(t, walletID, info.WalletOperationID)
+			require.NoError(t, model.DB.First(&lot, lot.ID).Error)
+			assert.Zero(t, lot.RemainingQuota)
+			var operations []model.UnifiedWalletOperation
+			require.NoError(t, model.DB.Where("user_id = ?", user.Id).Find(&operations).Error)
+			require.Len(t, operations, 1)
+			assert.Equal(t, model.WalletCommunity, operations[0].Mode)
+			assert.Zero(t, operations[0].TokenID)
+			require.Len(t, operations[0].Allocations, 2)
+			assert.Equal(t, model.WalletCharity, operations[0].Allocations[0].Kind)
+			assert.Equal(t, int64(100), operations[0].Allocations[0].Quota)
+			assert.Equal(t, model.WalletLegacy, operations[0].Allocations[1].Kind)
+			assert.Equal(t, int64(25), operations[0].Allocations[1].Quota)
+			billing.Refund(c)
+			billing.Refund(c)
+			require.NoError(t, model.DB.First(&lot, lot.ID).Error)
+			assert.Equal(t, int64(100), lot.RemainingQuota)
+			require.NoError(t, model.DB.First(user, user.Id).Error)
+			assert.Equal(t, 50, user.Quota)
+		}
+		c.Status(http.StatusNoContent)
+	}
+	router.POST(submit, handler)
+	router.POST("/v1/chat/completions", handler)
+	for _, route := range []string{"/v1/messages", "/v1/responses", "/v1/images/edits", "/v1/videos", "/v1beta/models/*model"} {
+		router.POST(route, func(c *gin.Context) {
+			assert.Equal(t, user.Id, c.GetInt("id"))
+			assert.Equal(t, "default", c.GetString("group"))
+			c.Status(http.StatusNoContent)
+		})
+	}
+	router.GET("/v1/*rest", handler)
+	nonce := 0
+	send := func(path, body, bearer, operation string, owner int, mediaType ...string) *httptest.ResponseRecorder {
+		method := http.MethodPost
+		if body == "" {
+			method = http.MethodGet
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		if len(mediaType) > 0 {
+			req.Header.Set("Content-Type", mediaType[0])
+		}
+		if operation != "" {
+			nonce++
+			stamp, n := fmt.Sprint(time.Now().Unix()), fmt.Sprintf("%032x", nonce)
+			canonical := strings.Join([]string{"community-wallet-v1", client, fmt.Sprint(owner), stamp, n, method, path, operation, fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}, "\n")
+			req.Header.Set("X-Community-User", fmt.Sprint(owner))
+			req.Header.Set("X-Community-Client", client)
+			req.Header.Set("X-Community-Timestamp", stamp)
+			req.Header.Set("X-Community-Nonce", n)
+			req.Header.Set("X-Community-Signature", common.GenerateHMACWithKey([]byte(strings.Repeat("w", 32)), canonical))
+			req.Header.Set("Idempotency-Key", operation)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+	for _, bad := range []string{strings.Replace(body, "default", "invalid", 1), strings.Replace(body, "example", "invalid", 1), strings.Replace(body, "/async-images/v1/tasks", "/v1/models", 1)} {
+		assert.Equal(t, 403, send(issue, bad, session.AccessToken, key, user.Id).Code)
+	}
+	assert.Equal(t, 403, send(issue, body, session.AccessToken, "", user.Id).Code)
+	assert.Equal(t, 403, send(issue, body, session.AccessToken, key, user.Id+1).Code)
+	assert.GreaterOrEqual(t, send(issue, body, "unrelated-pat", key, user.Id).Code, 400)
+	response := send(issue, body, session.AccessToken, key, user.Id)
+	require.Equal(t, 200, response.Code)
+	var issued struct {
+		Success bool
+		Data    struct {
+			Ticket string
+			UserID int
+		}
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &issued))
+	require.True(t, issued.Success)
+	require.Equal(t, user.Id, issued.Data.UserID)
+	ticket := issued.Data.Ticket
+	require.LessOrEqual(t, len(ticket), 512)
+	require.True(t, strings.HasPrefix(ticket, "ca1."))
+	const aliasBody = `{"group":"default","model":"qwen3-max@thinking:on","path":"/v1/messages"}`
+	aliasOperation := strings.Repeat("c", 64)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "qwen3-max", ChannelId: 2, Enabled: true}).Error)
+	alias := send(issue, aliasBody, session.AccessToken, aliasOperation, user.Id)
+	if assert.Equal(t, http.StatusOK, alias.Code) {
+		require.NoError(t, common.Unmarshal(alias.Body.Bytes(), &issued))
+		assert.Equal(t, 401, send("/v1/messages", `{"model":"qwen3-max"}`, issued.Data.Ticket, aliasOperation, user.Id).Code)
+		assert.Equal(t, 204, send("/v1/messages", `{"model":"qwen3-max@thinking:on"}`, issued.Data.Ticket, aliasOperation, user.Id).Code)
+	}
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = 2").Update("enabled", false).Error)
+	assert.Equal(t, 403, send(issue, aliasBody, session.AccessToken, aliasOperation, user.Id).Code)
+	aged := func(original string, age int64) string {
+		raw, err := base64.RawURLEncoding.DecodeString(strings.Split(original, ".")[1])
+		require.NoError(t, err)
+		var token communityTicket
+		require.NoError(t, common.Unmarshal(raw, &token))
+		token.Issued = time.Now().Unix() - age
+		raw, err = common.Marshal(token)
+		require.NoError(t, err)
+		payload := base64.RawURLEncoding.EncodeToString(raw)
+		return "ca1." + payload + "." + communityTicketMAC(payload)
+	}
+	const geminiPath = "/v1beta/models/example:generateContent"
+	const geminiBody = `{"group":"default","model":"example","path":"/v1beta/models/example:generateContent","nativeImage":true}`
+	imageOperation := strings.Repeat("d", 64)
+	image := send(issue, geminiBody, session.AccessToken, imageOperation, user.Id)
+	require.Equal(t, http.StatusOK, image.Code)
+	require.NoError(t, common.Unmarshal(image.Body.Bytes(), &issued))
+	const imagePayload = `{"contents":[],"generationConfig":{"responseModalities":["IMAGE"]}}`
+	assert.Equal(t, 401, send(geminiPath, imagePayload, aged(issued.Data.Ticket, 80*60), imageOperation, user.Id).Code)
+	assert.Equal(t, 204, send(geminiPath, imagePayload, aged(issued.Data.Ticket, 75*60), imageOperation, user.Id).Code)
+	for idx, path := range []string{"/v1/messages", "/v1/responses", "/async-images/v1/edits", "/async-videos/v1/tasks", "/v1beta/models/example:generateContent", "/v1beta/models/example:streamGenerateContent?alt=sse"} {
+		operation := fmt.Sprintf("%064x", idx+1)
+		reply := send(issue, strings.Replace(body, "/async-images/v1/tasks", path, 1), session.AccessToken, operation, user.Id)
+		require.Equal(t, http.StatusOK, reply.Code, path)
+		require.NoError(t, common.Unmarshal(reply.Body.Bytes(), &issued))
+		payload, contentType := requestBody, gin.MIMEJSON
+		switch path {
+		case "/async-images/v1/edits", "/async-videos/v1/tasks":
+			var form strings.Builder
+			writer := multipart.NewWriter(&form)
+			require.NoError(t, writer.WriteField("model", "example"))
+			require.NoError(t, writer.Close())
+			payload, contentType = form.String(), writer.FormDataContentType()
+			if path == "/async-images/v1/edits" {
+				path = "/v1/images/edits"
+			} else {
+				path = "/v1/videos"
+				assert.Equal(t, 401, send(path, payload, aged(issued.Data.Ticket, 135*60), operation, user.Id, contentType).Code)
+				issued.Data.Ticket = aged(issued.Data.Ticket, 130*60)
+			}
+		default:
+			if strings.HasPrefix(path, "/v1beta/") {
+				payload = `{"contents":[]}`
+				assert.Equal(t, 401, send(path, payload, aged(issued.Data.Ticket, 35*60), operation, user.Id).Code)
+			}
+		}
+		assert.Equal(t, http.StatusNoContent, send(path, payload, issued.Data.Ticket, operation, user.Id, contentType).Code, path)
+	}
+	t.Setenv("COMMUNITY_ACCOUNT_RELAY_ENABLED", "false")
+	assert.Equal(t, 503, send(issue, body, session.AccessToken, key, user.Id).Code)
+	assert.Equal(t, 401, send("/v1/models", "", tamperDashboardToken(ticket), "", user.Id).Code)
+	assert.Equal(t, 401, send(submit, requestBody, ticket, "", user.Id).Code)
+	assert.Equal(t, 401, send(submit, requestBody, ticket, key, user.Id+1).Code)
+	assert.Equal(t, 401, send(submit, requestBody, ticket, strings.Repeat("b", 64), user.Id).Code)
+	assert.Equal(t, 401, send(submit, `{"model":"other"}`, ticket, key, user.Id).Code)
+	assert.Equal(t, 401, send("/v1/chat/completions", requestBody, ticket, key, user.Id).Code)
+	readOnly := aged(ticket, 80*60)
+	assert.Equal(t, 401, send(submit, requestBody, readOnly, key, user.Id).Code)
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = 1").Update("enabled", false).Error)
+	assert.Equal(t, 401, send(submit, requestBody, ticket, key, user.Id).Code)
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = 1").Update("enabled", true).Error)
+	assert.Equal(t, 204, send(submit, requestBody, aged(ticket, 75*60), key, user.Id).Code)
+	for id, op := range map[string]string{"mine": walletID, "other": "another-operation"} {
+		require.NoError(t, model.DB.Create(&model.Task{TaskID: id, UserId: user.Id, PrivateData: model.TaskPrivateData{WalletOperationID: op}}).Error)
+	}
+	preflight := send("/v1/models", "", readOnly, "", user.Id)
+	assert.Equal(t, 200, preflight.Code)
+	assert.Equal(t, key, preflight.Header().Get("X-Community-Idempotency-Key"))
+	assert.Equal(t, fmt.Sprint(user.Id), preflight.Header().Get("X-Community-User"))
+	for _, path := range []string{"/v1/tasks/mine", "/v1/tasks/mine/artifacts", "/v1/tasks/mine/artifacts/image.png/content", "/v1/videos/mine/content"} {
+		assert.Equal(t, 204, send(path, "", readOnly, "", user.Id).Code, path)
+	}
+	assert.Equal(t, 401, send("/v1/tasks/other", "", ticket, "", user.Id).Code)
+	assert.Equal(t, 401, send("/v1/tasks/mine", "", aged(ticket, communityReadSeconds), "", user.Id).Code)
+	// Keep the expected duplicate-key violation last in the PostgreSQL test transaction.
+	assert.Equal(t, 401, send(submit, requestBody, ticket, key, user.Id).Code)
 }
 
 func TestUnifiedWalletProofRejectsTamperingReplayAndWrongOwner(t *testing.T) {

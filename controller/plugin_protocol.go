@@ -226,11 +226,15 @@ func serveTaskPluginProtocol(
 		protocolRequest.Stream,
 	)
 
-	release, admissionErr := deps.admissions.acquire(
-		pinned.Plugin.Meta.Key,
-		common.GetContextKeyInt(c, constant.ContextKeyUserId),
-		common.GetContextKeyInt(c, constant.ContextKeyTokenId),
-	)
+	userID := common.GetContextKeyInt(c, constant.ContextKeyUserId)
+	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
+	var release func()
+	var admissionErr error
+	if tokenID == 0 && userID > 0 && c.GetInt(common.CommunityWalletUserKey) == userID && c.GetString(common.CommunityWalletOperationKey) != "" {
+		release, admissionErr = deps.admissions.acquireCommunity(pinned.Plugin.Meta.Key, userID)
+	} else {
+		release, admissionErr = deps.admissions.acquire(pinned.Plugin.Meta.Key, userID, tokenID)
+	}
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errPluginProtocolObservationLimitExceeded) {
 			logger.LogDebug(c, "task_plugin subsystem=protocol event=admission_rejected generation=%d plugin=%q reason=observation_limit", generation, pluginKey)

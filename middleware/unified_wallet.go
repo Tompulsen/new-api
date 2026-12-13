@@ -23,6 +23,10 @@ var walletNoncePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var walletRequestPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{16,128}$`)
 
 func walletProofFailure(c *gin.Context) {
+	if c.Request.URL.Path == "/api/user/community-relay" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Invalid wallet service authorization"})
+		return
+	}
 	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"message": "Invalid wallet service authorization", "type": "wallet_authorization_failed"}})
 }
 
@@ -85,7 +89,7 @@ func CommunityWalletProof() gin.HandlerFunc {
 			return
 		}
 		defer common.CleanupBodyStorage(c)
-		if !strings.HasPrefix(c.Request.URL.Path, "/v1/") && !strings.HasPrefix(c.Request.URL.Path, "/v1beta/") {
+		if c.Request.URL.Path != "/api/user/community-relay" && !strings.HasPrefix(c.Request.URL.Path, "/v1/") && !strings.HasPrefix(c.Request.URL.Path, "/v1beta/") {
 			walletProofFailure(c)
 			return
 		}
