@@ -27,6 +27,12 @@ var communitySourceHeaders = []string{"X-Community-Client-IP", "X-Community-Time
 func RegistrationSource() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path, method := c.Request.URL.EscapedPath(), c.Request.Method
+		// The relay's timestamp, nonce and signature belong to CommunityWalletProof.
+		// A registration-only client IP must still be rejected on this endpoint.
+		if method == http.MethodPost && path == "/api/user/community-relay" && len(c.Request.Header.Values("X-Community-Client-IP")) == 0 {
+			c.Next()
+			return
+		}
 		bridgeAllowed := (method == http.MethodGet && (path == "/api/status" || path == "/api/verification")) ||
 			(method == http.MethodPost && (path == "/api/user/register" || path == "/api/user/login" || path == "/api/user/login/select" || path == "/api/user/login/verify"))
 		deviceNeeded := bridgeAllowed || strings.HasPrefix(path, "/api/oauth/") || strings.HasPrefix(path, "/api/user/login/") || strings.HasPrefix(path, "/api/user/passkey/login/")
