@@ -1,13 +1,18 @@
 package gemini
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -17,6 +22,94 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
+
+// A native image can be repeated in several candidates, in Markdown, or in
+// later stream frames. Keep only fingerprints, never whole base64 strings.
+type geminiImageSet struct {
+	seen         map[[sha256.Size]byte]struct{}
+	community    bool
+	reason, host string
+}
+
+var geminiMarkdownImage = regexp.MustCompile(`(?i)!\[[^\]\r\n]*\]\(\s*(?:(https?://[^\s)]+)|data[:]image/(?:png|jpeg|webp);base64,([a-z0-9+/=]+))\s*\)`)
+
+func (images *geminiImageSet) add(source string, inline bool) {
+	if images.reason != "" || len(images.seen) > dto.MaxImageN || source == "" {
+		return
+	}
+	if !images.community && (strings.TrimSpace(source) == "" || (!inline && !strings.HasPrefix(source, "https://") && !strings.HasPrefix(source, "http://"))) {
+		return
+	}
+	key := sha256.Sum256(common.StringToByteSlice(source))
+	if _, exists := images.seen[key]; exists {
+		return
+	}
+	if images.community {
+		if len(images.seen) >= openai.MaxCommunityImageResults {
+			images.reason = "image_count_exceeded"
+			return
+		}
+		images.reason, images.host = openai.CommunityImageSourceFailure(source, inline)
+	}
+	images.seen[key] = struct{}{}
+}
+
+func (images *geminiImageSet) observe(response *dto.GeminiChatResponse) {
+	for _, candidate := range response.Candidates {
+		if images.community && candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "STOP" {
+			images.reason = "incomplete_image_result"
+			return
+		}
+		for _, part := range candidate.Content.Parts {
+			if part.Thought {
+				continue
+			}
+			if data := part.InlineData; data != nil {
+				switch strings.ToLower(data.MimeType) {
+				case "image/png", "image/jpeg", "image/webp":
+					images.add(data.Data, true)
+				}
+			}
+			if file := part.FileData; file != nil {
+				switch strings.ToLower(file.MimeType) {
+				case "", "image/png", "image/jpeg", "image/webp":
+					images.add(file.FileUri, false)
+				}
+			}
+			text := part.Text
+			for images.reason == "" && len(images.seen) <= dto.MaxImageN && strings.Contains(text, "![") {
+				match := geminiMarkdownImage.FindStringSubmatchIndex(text)
+				if match == nil {
+					break
+				}
+				if match[2] >= 0 {
+					images.add(text[match[2]:match[3]], false)
+				} else {
+					images.add(text[match[4]:match[5]], true)
+				}
+				text = text[match[1]:]
+			}
+		}
+	}
+}
+
+func communityGeminiBlocked(response *dto.GeminiChatResponse, body []byte) bool {
+	if feedback := response.PromptFeedback; feedback != nil && feedback.BlockReason != nil && *feedback.BlockReason != "" {
+		return true
+	}
+	// The delivery worker also rejects snake_case terminal events.
+	if bytes.Contains(body, []byte(`"block_reason"`)) && ojson.GetBytesNoCopy(body, "prompt_feedback.block_reason").Str != "" {
+		return true
+	}
+	if bytes.Contains(body, []byte(`"finish_reason"`)) {
+		for _, candidate := range ojson.GetBytesNoCopy(body, "candidates").Array() {
+			if finish := candidate.Get("finish_reason").Str; finish != "" && finish != "STOP" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
@@ -51,6 +144,20 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 
 	// 计算使用量（优先上游 UsageMetadata，缺失时本地估算并保留 Gemini 计费语义）
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
+	if snap := info.TieredBillingSnapshot; snap != nil && snap.EstimatedImageCount != nil {
+		owner := c.GetInt(common.CommunityWalletUserKey)
+		images := geminiImageSet{seen: make(map[[sha256.Size]byte]struct{}), community: owner > 0 && owner == info.UserId}
+		images.observe(&geminiResponse)
+		if images.community {
+			if communityGeminiBlocked(&geminiResponse, responseBody) || len(images.seen) == 0 {
+				images.reason = "missing_or_blocked_image"
+			}
+			if images.reason != "" {
+				return nil, openai.RejectCommunityImageResult(c, images.reason, images.host)
+			}
+		}
+		info.UpdateImageCount(int64(len(images.seen)))
+	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
@@ -103,7 +210,14 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	var images *geminiImageSet
+	if snap := info.TieredBillingSnapshot; snap != nil && snap.EstimatedImageCount != nil {
+		images = &geminiImageSet{seen: make(map[[sha256.Size]byte]struct{})}
+	}
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+		if images != nil {
+			images.observe(geminiResponse)
+		}
 		err := helper.StringData(c, string(service.PublicRelayEvent(c, "", common.StringToByteSlice(data))))
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))
@@ -112,4 +226,11 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
+	if apiErr == nil && images != nil && info.StreamStatus != nil {
+		end := info.StreamStatus.EndReason
+		if end == relaycommon.StreamEndReasonDone || end == relaycommon.StreamEndReasonEOF || len(images.seen) > info.RequestedImageCount() {
+			info.UpdateImageCount(int64(len(images.seen)))
+		}
+	}
+	return usage, apiErr
 }

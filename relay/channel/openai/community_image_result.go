@@ -21,7 +21,7 @@ import (
 )
 
 // The delivery worker accepts at most ten results, independently of request billing limits.
-const maxCommunityImageResults = 10
+const MaxCommunityImageResults = 10
 
 // Reject unusable community results before output and settlement. The normal
 // request-failure hook then releases the original reservation without regenerating.
@@ -34,11 +34,27 @@ func communityImageResultError(c *gin.Context, info *relaycommon.RelayInfo, body
 	if reason == "" {
 		return nil
 	}
+	return RejectCommunityImageResult(c, reason, host)
+}
+
+// RejectCommunityImageResult releases the reservation via the normal failure path.
+func RejectCommunityImageResult(c *gin.Context, reason, host string) *types.NewAPIError {
 	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "upstream_image_result_invalid")
 	logger.LogWarn(c, fmt.Sprintf("Community image result rejected before settlement: reason=%s host=%q", reason, host))
 	_, message := i18n.PublicError(c, http.StatusBadGateway, "upstream_image_result_invalid")
 	return types.NewOpenAIError(fmt.Errorf("%s", message),
 		"upstream_image_result_invalid", http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+}
+
+// CommunityImageSourceFailure checks a single source without fetching it.
+func CommunityImageSourceFailure(value string, inline bool) (string, string) {
+	if !inline {
+		return communityImageURLFailure(value)
+	}
+	if !validCommunityInlineImage(value) {
+		return "invalid_image_base64", ""
+	}
+	return "", ""
 }
 
 func validateCommunityImageResult(body []byte) (string, string) {
@@ -51,7 +67,7 @@ func validateCommunityImageResult(body []byte) (string, string) {
 	} else if data.Exists() && data.Type != ojson.Null {
 		return "invalid_image_data", ""
 	}
-	if len(items) > maxCommunityImageResults {
+	if len(items) > MaxCommunityImageResults {
 		return "image_count_exceeded", ""
 	}
 	seen := make(map[string]bool)
@@ -83,7 +99,7 @@ func validateCommunityImageResult(body []byte) (string, string) {
 	// Some compatible providers add URL-only results outside the standard data.
 	urls := ojson.GetBytesNoCopy(body, "image_urls")
 	if urls.Exists() {
-		if !urls.IsArray() || len(urls.Array()) > maxCommunityImageResults {
+		if !urls.IsArray() || len(urls.Array()) > MaxCommunityImageResults {
 			return "invalid_image_urls", ""
 		}
 		for _, source := range urls.Array() {
@@ -100,7 +116,7 @@ func validateCommunityImageResult(body []byte) (string, string) {
 			count++
 		}
 	}
-	if count == 0 || count > maxCommunityImageResults {
+	if count == 0 || count > MaxCommunityImageResults {
 		return "invalid_image_count", ""
 	}
 	return "", ""

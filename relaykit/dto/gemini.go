@@ -335,6 +335,26 @@ type GeminiFileData struct {
 	FileUri  string `json:"fileUri,omitempty"`
 }
 
+func (f *GeminiFileData) UnmarshalJSON(data []byte) error {
+	type alias GeminiFileData
+	var fields struct {
+		alias
+		MimeTypeSnake string `json:"mime_type"`
+		FileUriSnake  string `json:"file_uri"`
+	}
+	if err := kitutil.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*f = GeminiFileData(fields.alias)
+	if f.MimeType == "" {
+		f.MimeType = fields.MimeTypeSnake
+	}
+	if f.FileUri == "" {
+		f.FileUri = fields.FileUriSnake
+	}
+	return nil
+}
+
 type GeminiPart struct {
 	Text             string                  `json:"text,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
@@ -351,13 +371,14 @@ type GeminiPart struct {
 	CodeExecutionResult *GeminiPartCodeExecutionResult `json:"codeExecutionResult,omitempty"`
 }
 
-// UnmarshalJSON accepts snake_case aliases for inline data and media processing.
+// UnmarshalJSON accepts snake_case aliases for media parts.
 func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	// Alias to avoid recursion during unmarshalling
 	type Alias GeminiPart
 	var aux struct {
 		Alias
 		InlineDataSnake      *GeminiInlineData `json:"inline_data,omitempty"`
+		FileDataSnake        *GeminiFileData   `json:"file_data,omitempty"`
 		MediaProcessingSnake json.RawMessage   `json:"media_processing,omitempty"`
 	}
 
@@ -367,6 +388,9 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 
 	// Assign fields from alias
 	*p = GeminiPart(aux.Alias)
+	if p.FileData == nil {
+		p.FileData = aux.FileDataSnake
+	}
 
 	// Prioritize snake_case for InlineData if present
 	if aux.InlineDataSnake != nil {

@@ -11,14 +11,123 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNativeGeminiSettlementUsesDeliveredImages(t *testing.T) {
+	var overflow strings.Builder
+	for i := range dto.MaxImageN + 1 {
+		fmt.Fprintf(&overflow, "![image](https://example.org/%d.png)", i)
+	}
+	const expr = `(param("generationConfig.imageConfig.imageSize") == "8K" ? tier("8K", fixed(1.5)) : tier("standard", fixed(1.2))) * image_count`
+	const pair = `{"candidates":[{"finishReason":"STOP","content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgph"}},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgpi"}}]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":12,"totalTokenCount":14}}`
+	for _, tc := range []struct {
+		name, size, body string
+		images, quota    int
+	}{
+		{"two images with reported usage", "4K", pair, 2, 120000},
+		{"stream repeats images", "4K", "data: " + pair + "\n\ndata: " + pair + "\n\ndata: [DONE]\n\n", 2, 120000},
+		{"over limit keeps reservation", "4K", `{"candidates":[{"content":{"parts":[{"text":"` + overflow.String() + `"}]}}]}`, 1, 60000},
+		{"file aliases", "4K", `{"candidates":[{"content":{"parts":[{"file_data":{"file_uri":"https://example.org/a.png"}},{"fileData":{"file_uri":"https://example.org/b.png"}},{"file_data":{"mime_type":"audio/wav","file_uri":"https://example.org/c.wav"}}]}}]}`, 2, 120000},
+		{"8K mixed sources", "8K", `{"candidates":[{"content":{"parts":[
+			{"fileData":{"fileUri":"https://example.org/a.png"}},
+			{"text":"![a](https://example.org/a.png) ![b](data:` + `image/webp;base64,Yg==)"},
+			{"inline_data":{"mime_type":"image/png","data":"Yw=="}},
+			{"text":"![c](data:image/png;base64,Yw==)"},
+			{"thought":true,"inlineData":{"mimeType":"image/png","data":"ZA=="}},
+			{"inlineData":{"mimeType":"audio/wav","data":"ZQ=="}}
+		]}}]}`, 3, 225000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-test:generateContent", nil)
+			input := billingexpr.RequestInput{Body: []byte(fmt.Sprintf(`{"generationConfig":{"imageConfig":{"imageSize":%q,"layerMaxCount":5}}}`, tc.size))}
+			_, trace, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, input)
+			require.NoError(t, err)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:         types.RelayFormatGemini,
+				ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+				BillingRequestInput: &input,
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+					GroupRatio: 0.1, QuotaPerUnit: 500000, EstimatedImageCount: trace.ImageCount,
+				},
+			}
+			handler := GeminiTextGenerationHandler
+			if tc.body == pair {
+				info.UserId = 123
+				c.Set(common.CommunityWalletUserKey, info.UserId)
+			}
+			if strings.HasPrefix(tc.body, "data: ") {
+				oldTimeout := constant.StreamingTimeout
+				constant.StreamingTimeout = 300
+				t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+				handler = GeminiTextGenerationStreamHandler
+				info.IsStream = true
+			}
+			_, apiErr := handler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))})
+			require.Nil(t, apiErr)
+			ok, quota, result := service.TryTieredSettle(info, billingexpr.TokenParams{})
+			require.True(t, ok)
+			require.NotNil(t, result)
+			assert.Equal(t, tc.quota, quota)
+			require.NotNil(t, result.ImageCount)
+			assert.Equal(t, tc.images, *result.ImageCount)
+			assert.Equal(t, 1, *trace.ImageCount)
+		})
+	}
+	t.Run("legacy per-request price is not scaled", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-test:generateContent", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"}}
+		info.PriceData.UsePrice = true
+		_, apiErr := GeminiTextGenerationHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(pair))})
+		require.Nil(t, apiErr)
+		assert.False(t, info.PriceData.HasOtherRatio("n"))
+	})
+}
+
+func TestCommunityNativeGeminiRejectsUndeliverableResults(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	var links strings.Builder
+	for i := range 11 {
+		fmt.Fprintf(&links, "![img](https://example.org/%d.png)", i)
+	}
+	for name, body := range map[string]string{
+		"no image":            `{"candidates":[{"content":{"parts":[{"text":"no image"}]}}]}`,
+		"blocked after image": `{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"![a](https://example.org/a.png)"}]}}]}`,
+		"incomplete":          `{"candidates":[{"finish_reason":"MAX_TOKENS","content":{"parts":[{"text":"![a](https://example.org/a.png)"}]}}]}`,
+		"too many":            `{"candidates":[{"content":{"parts":[{"text":"` + links.String() + `"}]}}]}`,
+		"bad inline":          `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"YQ=="}}]}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-test:generateContent", nil)
+			c.Set(common.CommunityWalletUserKey, 123)
+			info := &relaycommon.RelayInfo{
+				UserId:                123,
+				ChannelMeta:           &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{EstimatedImageCount: common.GetPointer(1)},
+			}
+			_, apiErr := GeminiTextGenerationHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))})
+			require.NotNil(t, apiErr)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.Equal(t, "upstream_image_result_invalid", string(apiErr.GetErrorCode()))
+			assert.Empty(t, rec.Body.String())
+			assert.Nil(t, info.BillingImageCount)
+		})
+	}
+}
 
 func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
 	t.Parallel()
