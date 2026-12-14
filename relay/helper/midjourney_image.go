@@ -114,7 +114,17 @@ func validateMidjourneyImage(c *gin.Context, req *dto.ImageRequest, relayMode in
 			return errors.New("invalid Midjourney task or button")
 		}
 		mj.Mode, mj.Button = task.Mode, button
-		mj.JSON = map[string]any{"model": req.Model, "task_id": task.ID, "button": button}
+		mj.JSON = map[string]any{"model": req.Model, "task_id": task.ID}
+		if task.IndexedGrid {
+			// Keep the canonical button for pricing; only translate the provider request.
+			action := strings.TrimRight(button, "1234")
+			if (action != "upsample" && action != "variation") || len(button) != len(action)+1 {
+				return errors.New("invalid Midjourney grid button")
+			}
+			mj.JSON["action"], mj.JSON["index"] = action, int(button[len(action)]-'0')
+		} else {
+			mj.JSON["button"] = button
+		}
 	} else {
 		if err := mj.validateGeneration(fields, req.Prompt); err != nil {
 			return err

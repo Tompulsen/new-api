@@ -30,6 +30,8 @@ type MidjourneyImageTask struct {
 	ID        string   `json:"id"`
 	Mode      string   `json:"m"`
 	Buttons   []string `json:"b"`
+	// IndexedGrid selects action + index only for grids with opaque controls.
+	IndexedGrid bool `json:"i,omitempty"`
 }
 
 func midjourneyTaskCipher() (cipher.AEAD, error) {
