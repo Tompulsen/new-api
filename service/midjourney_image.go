@@ -30,7 +30,7 @@ type MidjourneyImageTask struct {
 	ID        string   `json:"id"`
 	Mode      string   `json:"m"`
 	Buttons   []string `json:"b"`
-	// IndexedGrid selects action + index only for grids with opaque controls.
+	// IndexedGrid marks a grid whose provider requires opaque button IDs.
 	IndexedGrid bool `json:"i,omitempty"`
 }
 

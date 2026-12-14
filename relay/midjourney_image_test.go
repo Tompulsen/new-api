@@ -215,16 +215,18 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 	buttonRequest := func(id, button string) string {
 		return fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":%q}`, id, button)
 	}
-	for _, action := range []string{"upsample", "variation"} {
-		for i := 1; i <= 4; i++ {
-			button := fmt.Sprintf("%s%d", action, i)
-			c, _ := midjourneyContext(t, buttonRequest(parent.ID, button), "application/json")
-			info := midjourneyInfo(t, c)
-			require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-grid", "action": action, "index": i}, helper.MidjourneyImage(c).JSON)
-			_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
-			require.NoError(t, err)
-			require.Equal(t, map[string]string{"upsample": "pick", "variation": "relax"}[action], trace.MatchedTier)
+	for i, button := range parent.Buttons {
+		c, _ := midjourneyContext(t, buttonRequest(parent.ID, button), "application/json")
+		info := midjourneyInfo(t, c)
+		slots := []string{"amx1_0", "amx1_1", "amx1_2", "amx1_3", "amx1_5", "amx1_6", "amx1_7", "amx1_8"}
+		require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-grid", "button": slots[i]}, helper.MidjourneyImage(c).JSON)
+		_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+		require.NoError(t, err)
+		tier := "relax"
+		if i < 4 {
+			tier = "pick"
 		}
+		require.Equal(t, tier, trace.MatchedTier)
 	}
 	for _, denied := range []string{"amx1_0", "reroll", "upscale_subtle", "variation5"} {
 		c, _ := midjourneyContext(t, buttonRequest(parent.ID, denied), "application/json")
@@ -232,6 +234,7 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		require.Error(t, err)
 	}
 	pick := buttonRequest(parent.ID, "upsample1")
+	require.Empty(t, relayResult(pick, strings.Replace(grid, `"amx1_8"`, `"amx1_8","amx1_9"`, 1)).Buttons)
 	require.Empty(t, relayResult(pick, grid).Buttons, "a picked image is not another initial grid")
 	require.Empty(t, relayResult(input, strings.Replace(grid, "amx1_8", "amx1_7", 1)).Buttons)
 	require.Empty(t, relayResult(input, strings.Replace(grid, `,"amx1_8"`, "", 1)).Buttons)
@@ -263,6 +266,10 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 	task := service.MidjourneyImageTask{ID: "private", UserID: 43, ChannelID: 8, Group: "default", Mode: "turbo", Buttons: []string{"reroll"}}
 	token, err := task.Seal()
 	require.NoError(t, err)
+	task.IndexedGrid = true
+	task.Buttons = []string{"upsample1", "upsample2", "upsample3", "upsample4", "variation1", "variation2", "variation3", "variation4"}
+	gridToken, err := task.Seal()
+	require.NoError(t, err)
 	var edit bytes.Buffer
 	form := multipart.NewWriter(&edit)
 	for key, value := range map[string]string{"model": "Midjourney", "prompt": "cup", "mode": "fast", "raw": "false", "seed": "0", "n": "1"} {
@@ -280,6 +287,7 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 		{"generation", generation, "application/json", generation, "relax"},
 		{"edit", edit.String(), form.FormDataContentType(), "", "fast"},
 		{"button", fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"reroll"}`, token), "application/json", `{"model":"Midjourney","button":"reroll","task_id":"private"}`, "turbo"},
+		{"indexed U1", fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"upsample1"}`, gridToken), "application/json", `{"model":"Midjourney","button":"amx1_0","task_id":"private"}`, "pick"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			received := make(chan bool, 2)
