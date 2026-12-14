@@ -35,6 +35,22 @@ type MidjourneyImageTask struct {
 	IndexedGrid    bool `json:"i,omitempty"`
 	V7             bool `json:"v7,omitempty"`
 	IndexedUpscale bool `json:"h,omitempty"`
+	CommunityPick  bool `json:"p,omitempty"`
+}
+
+// AvailableButtons keeps community attempts separate from the controls the
+// provider actually advertised. A legacy task never acquires the new flag.
+func (task *MidjourneyImageTask) AvailableButtons(community bool) []string {
+	if !task.CommunityPick || !community {
+		return task.Buttons
+	}
+	buttons := slices.Clone(task.Buttons)
+	for _, name := range []string{"upscale_subtle", "upscale_creative"} {
+		if !slices.Contains(buttons, name) {
+			buttons = append(buttons, name)
+		}
+	}
+	return buttons
 }
 
 func midjourneyTaskCipher() (cipher.AEAD, error) {
@@ -50,7 +66,7 @@ func midjourneyTaskCipher() (cipher.AEAD, error) {
 }
 
 // Seal returns a portable task handle, valid across replicas sharing CRYPTO_SECRET.
-// Only actions the provider actually offered on this result are authorized.
+// Keep only canonical provider names in Buttons; community attempts are scoped separately.
 func (task *MidjourneyImageTask) Seal() (string, error) {
 	if task.UserID <= 0 || task.ChannelID <= 0 || strings.TrimSpace(task.ID) == "" || len(task.ID) > 2048 ||
 		task.Group == "" || (task.Group == "auto") != (task.AutoGroup != "") {

@@ -60,11 +60,20 @@ func indexedMidjourneyButtons(buttons []string, count int) bool {
 
 // ResolveResultButtons translates only complete layouts on the expected
 // result type. Named buttons pass through to the task's normal allowlist.
-func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyImageTask) {
+func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyImageTask, community, single bool) {
 	task.V7 = mj.V7
 	switch mj.Button {
 	case "upsample1", "upsample2", "upsample3", "upsample4":
-		if mj.V7 && task.ID != mj.JSON["task_id"] && indexedMidjourneyButtons(task.Buttons, 10) {
+		if task.ID == mj.JSON["task_id"] || community && !single {
+			return
+		}
+		// A grid or an HD result is not an eligible single pick, even when
+		// the provider returns one preview image instead of separate tiles.
+		task.CommunityPick = community && !indexedMidjourneyButtons(task.Buttons, len(midjourneyGridButtons)) &&
+			!indexedMidjourneyButtons(task.Buttons, 15) && !slices.ContainsFunc(task.Buttons, func(name string) bool {
+			return strings.HasPrefix(name, "upsample") || strings.HasPrefix(name, "variation")
+		})
+		if mj.V7 && indexedMidjourneyButtons(task.Buttons, 10) {
 			// Only slot zero on a V7 pick is verified. HD results have a
 			// different layout, even though they use the same slot names.
 			task.IndexedUpscale = true
@@ -156,7 +165,8 @@ func validateMidjourneyImage(c *gin.Context, req *dto.ImageRequest, relayMode in
 		token, _ := fields["task_id"].(string)
 		button, _ := fields["button"].(string)
 		task, err := service.OpenMidjourneyImageTask(c, token)
-		if err != nil || task.AutoGroup != autoGroup || task.ChannelID != common.GetContextKeyInt(c, constant.ContextKeyChannelId) || !slices.Contains(task.Buttons, button) {
+		if err != nil || task.AutoGroup != autoGroup || task.ChannelID != common.GetContextKeyInt(c, constant.ContextKeyChannelId) ||
+			!slices.Contains(task.AvailableButtons(c.GetInt(common.CommunityWalletUserKey) == task.UserID), button) {
 			return errors.New("invalid Midjourney task or button")
 		}
 		mj.Mode, mj.Button, mj.V7 = task.Mode, button, task.V7
@@ -167,10 +177,7 @@ func validateMidjourneyImage(c *gin.Context, req *dto.ImageRequest, relayMode in
 				return errors.New("invalid Midjourney grid button")
 			}
 			button = "amx1_" + strconv.Itoa(index)
-		} else if task.IndexedUpscale {
-			if button != "upscale_subtle" {
-				return errors.New("invalid Midjourney upscale button")
-			}
+		} else if task.IndexedUpscale && button == "upscale_subtle" {
 			button = "amx1_0"
 		}
 		mj.JSON = map[string]any{"model": req.Model, "task_id": task.ID, "button": button}

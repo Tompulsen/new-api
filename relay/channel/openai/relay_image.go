@@ -119,7 +119,8 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 	if mj == nil || common.Unmarshal(body, &result) != nil {
 		return nil, fmt.Errorf("invalid Midjourney response")
 	}
-	if openaiImageResponseCount(body) == 0 {
+	imageCount := openaiImageResponseCount(body)
+	if imageCount == 0 {
 		if reason, _ := validateCommunityImageResult(body); reason != "" {
 			return nil, fmt.Errorf("missing Midjourney image")
 		}
@@ -134,12 +135,14 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 			AutoGroup: common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
 			Mode:      mj.Mode, Buttons: result.Buttons,
 		}
-		mj.ResolveResultButtons(&task)
+		community := info.UserId > 0 && c.GetInt(common.CommunityWalletUserKey) == info.UserId
+		single := imageCount == 1 && !ojson.GetBytesNoCopy(body, "data.1").Exists() && !ojson.GetBytesNoCopy(body, "image_urls.0").Exists()
+		mj.ResolveResultButtons(&task, community, single)
 		token, err := task.Seal()
 		if err != nil {
 			return nil, err
 		}
-		result.TaskID, result.Buttons = token, task.Buttons
+		result.TaskID, result.Buttons = token, task.AvailableButtons(community)
 	}
 	return common.Marshal(result)
 }
