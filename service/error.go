@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/tidwall/gjson"
 )
 
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
@@ -156,6 +157,30 @@ func EmbeddedErrorStatus(detail, statusCode, responseStatus ojson.Result) int {
 	return http.StatusBadGateway
 }
 
+// gjson also reads partial JSON. Only classify a complete error object, never a
+// message containing a provider diagnostic or a fragment of generated content.
+func upstreamErrorObject(body string) gjson.Result {
+	if gjson.Valid(body) {
+		if obj := gjson.Parse(body); obj.IsObject() {
+			return obj
+		}
+	}
+	return gjson.Result{}
+}
+
+func isPolicyRejection(obj gjson.Result) bool {
+	// Preserve the provider-specific classification used by WithOpenAIError.
+	if strings.HasPrefix(obj.Get("error.code").Str, "violation_fee.") || strings.HasPrefix(obj.Get("code").Str, "violation_fee.") {
+		return false
+	}
+	for _, path := range []string{"error.code", "error.type", "error_code", "code", "type"} {
+		if types.PublicErrorCode(obj.Get(path).Str) == types.ErrorCodePromptBlocked {
+			return true
+		}
+	}
+	return false
+}
+
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
@@ -176,17 +201,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	}
 
 	err = common.Unmarshal(responseBody, &errResponse)
-	if err != nil {
-		if showBodyWhenFail {
-			newApiErr.Err = buildErrWithBody("")
-		} else {
-			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
-			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
-		}
-		return
-	}
-
-	if common.GetJsonType(errResponse.Error) == "object" {
+	if err == nil && common.GetJsonType(errResponse.Error) == "object" {
 		// General format error (OpenAI, Anthropic, Gemini, etc.)
 		oaiError := errResponse.TryToOpenAIError()
 		if oaiError != nil {
@@ -197,13 +212,28 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 			return
 		}
 	}
+	code := types.ErrorCodeBadResponseStatusCode
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && isPolicyRejection(upstreamErrorObject(responseBodyText)) {
+		// A vendor may send only a code, or put it outside the OpenAI envelope.
+		code = types.ErrorCodePromptBlocked
+	} else if err != nil {
+		if showBodyWhenFail {
+			newApiErr.Err = buildErrWithBody("")
+		} else {
+			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
+			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
+		}
+		return
+	}
 	message := errResponse.ToMessage()
-	if message == "" {
+	if message == "" && code == types.ErrorCodePromptBlocked {
+		_, message = types.PublicError(resp.StatusCode, string(code))
+	} else if message == "" {
 		// The body parsed as JSON but carried no usable error message; log the
 		// raw body so the upstream failure remains diagnosable.
 		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message, body: %s", resp.StatusCode, responseBodyPreview))
 	}
-	newApiErr = types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	newApiErr = types.NewOpenAIError(errors.New(message), code, resp.StatusCode)
 	if showBodyWhenFail {
 		newApiErr.Err = buildErrWithBody(newApiErr.Error())
 	}
@@ -274,6 +304,9 @@ func TaskErrorWrapperLocal(err error, code string, statusCode int) *taskdto.Task
 // errors; see common.MaskSensitiveInfo.
 func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...string) *taskdto.TaskError {
 	text := err.Error()
+	if code == "fail_to_fetch_task" && statusCode >= 400 && statusCode < 500 && isPolicyRejection(upstreamErrorObject(text)) {
+		code = string(types.ErrorCodePromptBlocked)
+	}
 	lowerText := strings.ToLower(text)
 	if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
 		common.SysLog(common.LogText("error: %s", text))

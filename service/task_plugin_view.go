@@ -24,9 +24,18 @@ import (
 func TaskFailureClassification(task *model.Task) (int, string) {
 	var status int
 	var code string
-	for _, obj := range []gjson.Result{gjson.ParseBytes(task.Data), gjson.Parse(task.FailReason)} {
+	reason := task.FailReason
+	var prefixStatus int
+	if rest, ok := strings.CutPrefix(reason, "status_code="); ok {
+		n, detail, _ := strings.Cut(rest, ",")
+		prefixStatus, _ = strconv.Atoi(n)
+		reason = detail
+	}
+	var blocked bool
+	for _, obj := range []gjson.Result{upstreamErrorObject(string(task.Data)), upstreamErrorObject(reason)} {
+		blocked = blocked || isPolicyRejection(obj)
 		for _, path := range []string{"error.code", "error_code", "code"} {
-			if public := types.PublicErrorCode(obj.Get(path).String()); public != "" {
+			if public := types.PublicErrorCode(obj.Get(path).Str); public != "" && public != types.ErrorCodePromptBlocked {
 				code = string(public)
 				break
 			}
@@ -38,14 +47,14 @@ func TaskFailureClassification(task *model.Task) (int, string) {
 			}
 		}
 	}
-	if status == 0 {
-		if rest, ok := strings.CutPrefix(task.FailReason, "status_code="); ok {
-			n, _, _ := strings.Cut(rest, ",")
-			status, _ = strconv.Atoi(n)
-		}
+	if status == 0 || (prefixStatus >= 500 && prefixStatus <= 599) {
+		status = prefixStatus
 	}
 	if status < 400 || status > 599 {
 		status = http.StatusBadGateway
+	}
+	if blocked && status < 500 {
+		code = string(types.ErrorCodePromptBlocked)
 	}
 	return status, code
 }

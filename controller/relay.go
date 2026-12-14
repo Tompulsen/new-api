@@ -982,7 +982,12 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+	// Keep the usage log consistent with the public task rejection.
+	code := types.ErrorCodeBadResponseStatusCode
+	if taskErr.StatusCode/100 == 4 && types.PublicErrorCode(taskErr.Code) == types.ErrorCodePromptBlocked {
+		code = types.ErrorCodePromptBlocked
+	}
+	return types.NewOpenAIError(err, code, taskErr.StatusCode)
 }
 
 // decideTaskRetry is the single retry decision for task submissions. The
