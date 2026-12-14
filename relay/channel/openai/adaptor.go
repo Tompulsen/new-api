@@ -599,9 +599,9 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 					return nil, fmt.Errorf("failed to open image file %d: %w", i, err)
 				}
 
-				// If multiple images, use image[] as the field name
+				// Midjourney edits accept repeated image fields.
 				fieldName := "image"
-				if len(imageFiles) > 1 {
+				if len(imageFiles) > 1 && info.OriginModelName != service.MidjourneyImageModel {
 					fieldName = "image[]"
 				}
 

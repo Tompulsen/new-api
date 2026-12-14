@@ -1,0 +1,264 @@
+package relay
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func midjourneyContext(t *testing.T, body, contentType string) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	path := "/v1/images/generations"
+	if strings.HasPrefix(contentType, "multipart/") {
+		path = "/v1/images/edits"
+	}
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+	common.SetContextKey(c, constant.ContextKeyUserId, 43)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyChannelId, 8)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, service.MidjourneyImageModel)
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+	return c, recorder
+}
+
+func midjourneyInfo(t *testing.T, c *gin.Context) *relaycommon.RelayInfo {
+	t.Helper()
+	mode := relayconstant.Path2RelayMode(c.Request.URL.Path)
+	request, err := helper.GetAndValidOpenAIImageRequest(c, mode)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: service.MidjourneyImageModel, UserId: 43, Request: request,
+		RequestURLPath: c.Request.URL.Path, RelayMode: mode, RelayFormat: types.RelayFormatOpenAIImage,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 8, ChannelType: constant.ChannelTypeOpenAI},
+	}
+	input, err := helper.ResolveIncomingBillingExprRequestInput(c, info, true)
+	require.NoError(t, err)
+	require.NotContains(t, string(input.Body), "prompt")
+	require.NotContains(t, string(input.Body), "task_id")
+	info.BillingRequestInput = &input
+	return info
+}
+
+// Different fixture prices expose a wrong tier even when production uses a flat fee.
+const midjourneyTiers = `(param("button") == "upsample1" || param("button") == "upsample2" || param("button") == "upsample3" || param("button") == "upsample4") ? tier("pick", fixed(1)) : (param("button") == "upscale_subtle" || param("button") == "upscale_creative") ? (param("mode") == "turbo" ? tier("hd_turbo", fixed(7)) : param("mode") == "fast" ? tier("hd_fast", fixed(6)) : tier("hd_relax", fixed(5))) : (param("mode") == "turbo" ? tier("turbo", fixed(4)) : param("mode") == "fast" ? tier("fast", fixed(3)) : tier("relax", fixed(2)))`
+
+func TestMidjourneyImageTaskChainAndBilling(t *testing.T) {
+	db := setupRelayChannelDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	channel := &model.Channel{Id: 8, Type: constant.ChannelTypeOpenAI, Name: "fixture", Group: "default,vip", Models: "Midjourney", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, db.Create(&model.Ability{ChannelId: 8, Model: "Midjourney", Group: "default", Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.Ability{ChannelId: 8, Model: "Midjourney", Group: "vip", Enabled: true}).Error)
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	t.Cleanup(func() {
+		require.NoError(t, db.Delete(channel).Error)
+		require.NoError(t, db.Where("channel_id = ?", 8).Delete(&model.Ability{}).Error)
+		model.InitChannelCache()
+	})
+	c, rec := midjourneyContext(t, `{"model":"Midjourney","prompt":"cup --v 7","mode":"fast","stylize":0,"raw":false}`, "application/json")
+	info := midjourneyInfo(t, c)
+	info.PriceData.UsePrice = true
+	c.Set(common.CommunityWalletUserKey, 43)
+	response := `{"task_id":"provider-id","mode":"turbo","buttons":["upsample2","variation3","unknown"],"data":[{"url":"https://images.example/grid"},{"url":"https://images.example/1"},{"url":"https://images.example/2"},{"url":"https://images.example/3"},{"url":"https://images.example/4"}]}`
+	_, apiErr := openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(response))})
+	require.Nil(t, apiErr)
+	require.Equal(t, 1.0, info.PriceData.OtherRatios()["n"])
+	require.NotContains(t, rec.Body.String(), "provider-id")
+	var result struct {
+		TaskID  string   `json:"task_id"`
+		Buttons []string `json:"buttons"`
+		Mode    string   `json:"mode"`
+		Data    []any    `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+	require.Len(t, result.Data, 5)
+	require.Equal(t, "fast", result.Mode)
+	require.Equal(t, []string{"upsample2", "variation3"}, result.Buttons)
+	require.True(t, strings.HasPrefix(result.TaskID, "mj1_"))
+	token := result.TaskID
+	info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+		ExprString: `tier("request", fixed(4.2))`, ExprHash: billingexpr.ExprHashString(`tier("request", fixed(4.2))`),
+		BillingMode: "tiered_expr", GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit,
+	}
+	ok, quota, settled := service.TryTieredSettle(info, billingexpr.TokenParams{})
+	require.True(t, ok)
+	require.NotNil(t, settled)
+	require.Equal(t, common.QuotaRound(4.2*common.QuotaPerUnit), quota)
+	for _, tc := range []struct{ button, tier string }{{"variation3", "fast"}, {"upsample2", "pick"}} {
+		body := fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":%q}`, token, tc.button)
+		c, rec = midjourneyContext(t, body, "application/json")
+		require.NoError(t, service.PinMidjourneyImageTask(c))
+		pin, found, _ := service.GetChannelConstraints(c).ResolvedPin()
+		require.True(t, found)
+		require.Equal(t, 8, pin.ChannelId)
+		info = midjourneyInfo(t, c)
+		_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+		require.NoError(t, err)
+		require.Equal(t, tc.tier, trace.MatchedTier)
+		require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "provider-id", "button": tc.button}, helper.MidjourneyImage(c).JSON)
+	}
+	response = `{"task_id":"next-id","buttons":["upscale_subtle"],"data":[{"url":"https://images.example/single"}]}`
+	_, apiErr = openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(response))})
+	require.Nil(t, apiErr)
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+	require.NotEqual(t, token, result.TaskID)
+	c, _ = midjourneyContext(t, fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"upscale_subtle"}`, result.TaskID), "application/json")
+	info = midjourneyInfo(t, c)
+	_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+	require.NoError(t, err)
+	require.Equal(t, "hd_fast", trace.MatchedTier)
+	for _, tc := range []struct {
+		token, button, extra string
+		user, channel        int
+	}{
+		{token, "reroll", "", 43, 8}, {token, "upsample2", `,"mode":"relax"`, 43, 8},
+		{token + "A", "upsample2", "", 43, 8}, {token, "upsample2", "", 44, 8}, {token, "upsample2", "", 43, 9},
+	} {
+		body := fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":%q%s}`, tc.token, tc.button, tc.extra)
+		c, _ := midjourneyContext(t, body, "application/json")
+		common.SetContextKey(c, constant.ContextKeyUserId, tc.user)
+		common.SetContextKey(c, constant.ContextKeyChannelId, tc.channel)
+		_, err = helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		require.Error(t, err)
+	}
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "vip")
+	require.Error(t, service.PinMidjourneyImageTask(c))
+	_, err = helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+	require.Error(t, err, "the same channel must not authorize a different price group")
+
+	t.Run("auto keeps the actual group", func(t *testing.T) {
+		oldGroups, oldRatios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
+		oldAuto := setting.AutoGroups2JsonString()
+		t.Cleanup(func() {
+			require.NoError(t, setting.UpdateAutoGroupsByJsonString(oldAuto))
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldGroups))
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+		})
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2}`))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["default","vip"]`))
+		c, rec := midjourneyContext(t, `{"model":"Midjourney","prompt":"cup"}`, "application/json")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, "vip")
+		info := midjourneyInfo(t, c)
+		_, apiErr := openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(response))})
+		require.Nil(t, apiErr)
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+		c, _ = midjourneyContext(t, fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"upscale_subtle"}`, result.TaskID), "application/json")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+		require.NoError(t, service.PinMidjourneyImageTask(c))
+		require.Equal(t, "vip", common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+		midjourneyInfo(t, c)
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, "default")
+		_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		require.Error(t, err)
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, "vip")
+		common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"default"})
+		require.Error(t, service.PinMidjourneyImageTask(c))
+		_, err = helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		require.Error(t, err)
+	})
+}
+
+func TestMidjourneyInvalidGeneration(t *testing.T) {
+	for _, fields := range []string{
+		`"prompt":""`, `"prompt":"cup --raw --fast"`, `"prompt":"cup --v"`, `"prompt":"cup --v 7 --niji 6"`,
+		`"prompt":"cup --v 7","version":"8.2"`, `"prompt":"cup","version":"9"`, `"prompt":"cup","mode":"free"`,
+		`"prompt":"cup","n":0`, `"prompt":"cup","n":2`, `"prompt":"cup","parameters":{"n":2}`, `"prompt":"cup","stream":false`,
+		`"prompt":"cup","size":"0:1"`, `"prompt":"cup","mask":"x"`, `"prompt":"cup","image":"https://example.com/input.png"`,
+		`"prompt":"cup","stop":9`, `"prompt":"cup","chaos":101`, `"prompt":"cup","seed":4294967296`, `"prompt":"cup","raw":"false"`,
+	} {
+		c, _ := midjourneyContext(t, `{"model":"Midjourney",`+fields+`}`, "application/json")
+		_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		require.Error(t, err, fields)
+	}
+}
+
+func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	task := service.MidjourneyImageTask{ID: "private", UserID: 43, ChannelID: 8, Group: "default", Mode: "turbo", Buttons: []string{"reroll"}}
+	token, err := task.Seal()
+	require.NoError(t, err)
+	var edit bytes.Buffer
+	form := multipart.NewWriter(&edit)
+	for key, value := range map[string]string{"model": "Midjourney", "prompt": "cup", "mode": "fast", "raw": "false", "seed": "0", "n": "1"} {
+		require.NoError(t, form.WriteField(key, value))
+	}
+	for i := 0; i < 2; i++ {
+		part, err := form.CreateFormFile("image", "test.png")
+		require.NoError(t, err)
+		_, err = io.WriteString(part, "\x89PNG\r\n\x1a\nfixture")
+		require.NoError(t, err)
+	}
+	require.NoError(t, form.Close())
+	generation := `{"model":"Midjourney","prompt":"cup","version":"8.2","size":"3:2","stylize":0,"raw":false,"seed":4294967295,"no":["logo","text"]}`
+	for _, tc := range []struct{ name, body, contentType, expected, tier string }{
+		{"generation", generation, "application/json", generation, "relax"},
+		{"edit", edit.String(), form.FormDataContentType(), "", "fast"},
+		{"button", fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"reroll"}`, token), "application/json", `{"model":"Midjourney","button":"reroll","task_id":"private"}`, "turbo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan bool, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- true
+				if tc.name == "edit" {
+					assert.NoError(t, r.ParseMultipartForm(1<<20))
+					assert.Len(t, r.MultipartForm.File["image"], 2)
+					assert.Equal(t, "false", r.FormValue("raw"))
+					assert.Equal(t, "0", r.FormValue("seed"))
+				} else {
+					data, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.JSONEq(t, tc.expected, string(data))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_, _ = io.WriteString(w, `{"error":{"code":"task_timeout","message":"timeout"}}`)
+			}))
+			defer server.Close()
+			c, _ := midjourneyContext(t, tc.body, tc.contentType)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture")
+			info := midjourneyInfo(t, c)
+			_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+			require.NoError(t, err)
+			require.Equal(t, tc.tier, trace.MatchedTier)
+			apiErr := ImageHelper(c, info)
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusGatewayTimeout, apiErr.StatusCode, apiErr.Error())
+			require.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 3).Action)
+			require.Len(t, received, 1)
+		})
+	}
+}

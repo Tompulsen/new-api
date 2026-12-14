@@ -65,7 +65,16 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, invalid
 	}
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	if info.OriginModelName == service.MidjourneyImageModel {
+		responseBody, err = midjourneyImageResult(c, info, responseBody)
+		if err != nil {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		// The grid and its four automatic crops are one paid task.
+		info.UpdateImageCount(1)
+	} else {
+		info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	}
 
 	normalizeOpenAIUsage(&usageResp.Usage)
 	if info.ChannelType == constant.ChannelTypeOpenAI {
@@ -94,6 +103,44 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		timing.WriteMS = common.GetPointer(time.Since(info.StartTime).Milliseconds())
 	}
 	return &usageResp.Usage, nil
+}
+
+func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	var result struct {
+		Created   json.RawMessage `json:"created,omitempty"`
+		Data      json.RawMessage `json:"data,omitempty"`
+		ImageURLs json.RawMessage `json:"image_urls,omitempty"`
+		Usage     json.RawMessage `json:"usage,omitempty"`
+		TaskID    string          `json:"task_id,omitempty"`
+		Buttons   []string        `json:"buttons,omitempty"`
+		Mode      string          `json:"mode"`
+	}
+	mj := helper.MidjourneyImage(c)
+	if mj == nil || common.Unmarshal(body, &result) != nil {
+		return nil, fmt.Errorf("invalid Midjourney response")
+	}
+	if openaiImageResponseCount(body) == 0 {
+		if reason, _ := validateCommunityImageResult(body); reason != "" {
+			return nil, fmt.Errorf("missing Midjourney image")
+		}
+	}
+	result.Mode = mj.Mode
+	if result.TaskID == "" {
+		result.Buttons = nil
+	} else {
+		task := service.MidjourneyImageTask{
+			ID: result.TaskID, UserID: info.UserId, ChannelID: info.ChannelId,
+			Group:     common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+			AutoGroup: common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
+			Mode:      mj.Mode, Buttons: result.Buttons,
+		}
+		token, err := task.Seal()
+		if err != nil {
+			return nil, err
+		}
+		result.TaskID, result.Buttons = token, task.Buttons
+	}
+	return common.Marshal(result)
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image

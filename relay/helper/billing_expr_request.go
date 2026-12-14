@@ -16,6 +16,11 @@ import (
 // others it is not loaded, so a disk-cached body never moves into memory and
 // the snapshot does not keep the whole request alive until settlement.
 func ResolveIncomingBillingExprRequestInput(c *gin.Context, info *relaycommon.RelayInfo, readsBody bool) (billingexpr.RequestInput, error) {
+	// For button actions the caller supplies no mode. Price from the sealed
+	// parent task, using the same small snapshot for JSON and multipart.
+	if readsBody && c != nil && info != nil && MidjourneyImage(c) != nil {
+		return ResolveImageBillingRequestInput(c, info, billingexpr.RequestInput{Headers: cloneStringMap(info.RequestHeaders)})
+	}
 	if info != nil && info.BillingRequestInput != nil {
 		input := cloneRequestInput(*info.BillingRequestInput)
 		merged := cloneStringMap(info.RequestHeaders)
@@ -62,6 +67,11 @@ func ResolveImageBillingRequestInput(c *gin.Context, info *relaycommon.RelayInfo
 		return input, err
 	}
 	body := map[string]any{"model": request.Model, "n": count, "size": request.Size, "quality": request.Quality}
+	if c != nil {
+		if mj := MidjourneyImage(c); mj != nil {
+			body["mode"], body["button"] = mj.Mode, mj.Button
+		}
+	}
 	if request.BillingParameters != nil {
 		body["parameters"] = request.BillingParameters
 	}

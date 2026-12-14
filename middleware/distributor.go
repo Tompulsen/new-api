@@ -97,6 +97,12 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
+		if modelRequest.Model == service.MidjourneyImageModel && c.Request.URL.Path == "/v1/images/generations" {
+			if err := service.PinMidjourneyImageTask(c); err != nil {
+				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}), types.ErrorCodeInvalidRequest)
+				return
+			}
+		}
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError

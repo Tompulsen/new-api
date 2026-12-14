@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -68,7 +70,18 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 	validateQuantity := false
 
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	mj := helper.MidjourneyImage(c)
+	if info.OriginModelName == service.MidjourneyImageModel || mj != nil {
+		if mj == nil || info.OriginModelName != service.MidjourneyImageModel || request.Model != service.MidjourneyImageModel ||
+			(info.ApiType != constant.APITypeOpenAI && info.ApiType != constant.APITypeNewAPI) || info.IsStream {
+			return types.NewErrorWithStatusCode(errors.New("invalid Midjourney image route"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		// A timeout may still leave a paid generation running upstream.
+		service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
+			ChannelId: info.ChannelId, Source: taskdto.PinSourceOriginTask, Rank: taskdto.PinRankOriginTask, RetryMode: taskdto.PinRetrySingleAttempt,
+		})
+	}
+	if mj == nil && (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -136,11 +149,18 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			}
 			requestBody = convertedRequest.(io.Reader)
 		default:
+			if mj != nil {
+				convertedRequest = mj.JSON
+			}
 			jsonData, err = common.Marshal(convertedRequest)
 			if err != nil {
 				return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 			}
 
+			var validated [sha256.Size]byte
+			if mj != nil {
+				validated = sha256.Sum256(jsonData)
+			}
 			if jsonData, newAPIError = requestplugin.Outbound(c, info, jsonData); newAPIError != nil {
 				return newAPIError
 			}
@@ -150,6 +170,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 				if err != nil {
 					return newAPIErrorFromParamOverride(err)
 				}
+			}
+			if mj != nil && validated != sha256.Sum256(jsonData) {
+				return types.NewErrorWithStatusCode(errors.New("cannot override validated Midjourney parameters"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			}
 			if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 				return newAPIError
@@ -182,7 +205,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		}
 	}
 	if jsonData != nil {
-		logger.LogDebug(c, "image request body: %s", jsonData)
+		if mj == nil {
+			logger.LogDebug(c, "image request body: %s", jsonData)
+		}
 		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -208,6 +233,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		if mj != nil && info.IsStream {
+			service.CloseResponseBodyGracefully(httpResp)
+			return types.NewOpenAIError(errors.New("unexpected Midjourney stream"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		}
 		if info.IsStream {
 			info.ImageTiming = nil
 		} else if info.ImageTiming != nil {
