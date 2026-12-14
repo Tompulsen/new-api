@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -135,13 +134,7 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 			AutoGroup: common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
 			Mode:      mj.Mode, Buttons: result.Buttons,
 		}
-		// Only the complete grid layout can use indexed U/V buttons. Never
-		// interpret opaque single-image controls (including HD) as a grid.
-		if (mj.Button == "" || strings.HasPrefix(mj.Button, "variation") || mj.Button == "reroll") &&
-			slices.Equal(result.Buttons, []string{"amx1_0", "amx1_1", "amx1_2", "amx1_3", "amx1_4", "amx1_5", "amx1_6", "amx1_7", "amx1_8"}) {
-			task.IndexedGrid = true
-			task.Buttons = []string{"upsample1", "upsample2", "upsample3", "upsample4", "variation1", "variation2", "variation3", "variation4"}
-		}
+		mj.ResolveResultButtons(&task)
 		token, err := task.Seal()
 		if err != nil {
 			return nil, err

@@ -30,8 +30,11 @@ type MidjourneyImageTask struct {
 	ID        string   `json:"id"`
 	Mode      string   `json:"m"`
 	Buttons   []string `json:"b"`
-	// IndexedGrid marks a grid whose provider requires opaque button IDs.
-	IndexedGrid bool `json:"i,omitempty"`
+	// Keep opaque button layouts and the original V7 selection in the sealed
+	// task. Older grids without version evidence still allow their U/V actions.
+	IndexedGrid    bool `json:"i,omitempty"`
+	V7             bool `json:"v7,omitempty"`
+	IndexedUpscale bool `json:"h,omitempty"`
 }
 
 func midjourneyTaskCipher() (cipher.AEAD, error) {

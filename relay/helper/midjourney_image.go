@@ -29,6 +29,7 @@ const midjourneyReferenceLimit = 8 << 20
 // never forward the DTO's unvalidated Extra map, even in passthrough mode.
 type MidjourneyImageRequest struct {
 	Mode, Button string
+	V7           bool
 	JSON         map[string]any // nil for multipart edits
 }
 
@@ -36,6 +37,51 @@ func MidjourneyImage(c *gin.Context) *MidjourneyImageRequest {
 	value, _ := c.Get(midjourneyContextKey)
 	request, _ := value.(*MidjourneyImageRequest)
 	return request
+}
+
+// The documented grid order places reroll between the four picks and the
+// four variations. Never use the position in a task's filtered button list.
+var midjourneyGridButtons = []string{
+	"upsample1", "upsample2", "upsample3", "upsample4", "reroll",
+	"variation1", "variation2", "variation3", "variation4",
+}
+
+func indexedMidjourneyButtons(buttons []string, count int) bool {
+	if len(buttons) != count {
+		return false
+	}
+	for i, button := range buttons {
+		if button != "amx1_"+strconv.Itoa(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveResultButtons translates only complete layouts on the expected
+// result type. Named buttons pass through to the task's normal allowlist.
+func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyImageTask) {
+	task.V7 = mj.V7
+	switch mj.Button {
+	case "upsample1", "upsample2", "upsample3", "upsample4":
+		if mj.V7 && task.ID != mj.JSON["task_id"] && indexedMidjourneyButtons(task.Buttons, 10) {
+			// Only slot zero on a V7 pick is verified. HD results have a
+			// different layout, even though they use the same slot names.
+			task.IndexedUpscale = true
+			task.Buttons = []string{"upscale_subtle"}
+		}
+		return
+	case "pan_left", "pan_right", "pan_up", "pan_down", "zoom_out_2", "zoom_out_1_5":
+		// Pan and zoom can switch model versions on the resulting grid.
+		task.V7 = false
+	case "", "reroll", "variation1", "variation2", "variation3", "variation4", "low_variation", "high_variation":
+	default:
+		return
+	}
+	if indexedMidjourneyButtons(task.Buttons, len(midjourneyGridButtons)) {
+		task.IndexedGrid = true
+		task.Buttons = slices.Clone(midjourneyGridButtons)
+	}
 }
 
 var midjourneyNumbers = map[string][2]uint64{
@@ -113,17 +159,19 @@ func validateMidjourneyImage(c *gin.Context, req *dto.ImageRequest, relayMode in
 		if err != nil || task.AutoGroup != autoGroup || task.ChannelID != common.GetContextKeyInt(c, constant.ContextKeyChannelId) || !slices.Contains(task.Buttons, button) {
 			return errors.New("invalid Midjourney task or button")
 		}
-		mj.Mode, mj.Button = task.Mode, button
+		mj.Mode, mj.Button, mj.V7 = task.Mode, button, task.V7
 		if task.IndexedGrid {
-			// Index aliases resolve to names the provider rejects on opaque grids.
-			// Keep the canonical billing button above and send the original slot.
-			button = map[string]string{
-				"upsample1": "amx1_0", "upsample2": "amx1_1", "upsample3": "amx1_2", "upsample4": "amx1_3",
-				"variation1": "amx1_5", "variation2": "amx1_6", "variation3": "amx1_7", "variation4": "amx1_8",
-			}[button]
-			if button == "" {
+			// Preserve the canonical button for billing; only translate the wire value.
+			index := slices.Index(midjourneyGridButtons, button)
+			if index < 0 {
 				return errors.New("invalid Midjourney grid button")
 			}
+			button = "amx1_" + strconv.Itoa(index)
+		} else if task.IndexedUpscale {
+			if button != "upscale_subtle" {
+				return errors.New("invalid Midjourney upscale button")
+			}
+			button = "amx1_0"
 		}
 		mj.JSON = map[string]any{"model": req.Model, "task_id": task.ID, "button": button}
 	} else {
@@ -205,7 +253,7 @@ func (mj *MidjourneyImageRequest) validateGeneration(fields map[string]any, prom
 			return invalid
 		}
 	}
-	return validateMidjourneyPrompt(prompt, fields)
+	return mj.validatePrompt(prompt, fields)
 }
 
 func validMidjourneyVersion(name, value string) bool {
@@ -215,9 +263,10 @@ func validMidjourneyVersion(name, value string) bool {
 	return value == "8.2" || value == "8.1" || value == "7" || value == "6.1"
 }
 
-func validateMidjourneyPrompt(prompt string, fields map[string]any) error {
+func (mj *MidjourneyImageRequest) validatePrompt(prompt string, fields map[string]any) error {
 	aliases := map[string]string{"ar": "size", "aspect": "size", "s": "stylize", "c": "chaos", "w": "weird", "v": "version", "niji": "niji_version"}
 	version := fields["version"] != nil || fields["niji_version"] != nil
+	mj.V7 = fields["version"] == "7"
 	tokens := strings.Fields(prompt)
 	for i, token := range tokens {
 		if !strings.HasPrefix(token, "--") {
@@ -241,6 +290,7 @@ func validateMidjourneyPrompt(prompt string, fields map[string]any) error {
 			if version || !validMidjourneyVersion(name, value) {
 				return errors.New("invalid or duplicate Midjourney prompt version")
 			}
+			mj.V7 = name == "version" && value == "7"
 			version = true
 		case "size", "stylize", "chaos", "weird", "seed", "stop", "raw", "tile", "no":
 			if fields[name] != nil {
