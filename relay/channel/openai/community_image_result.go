@@ -25,16 +25,16 @@ const MaxCommunityImageResults = 10
 
 // Reject unusable community results before output and settlement. The normal
 // request-failure hook then releases the original reservation without regenerating.
-func communityImageResultError(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.NewAPIError {
+func communityImageResultCount(c *gin.Context, info *relaycommon.RelayInfo, body []byte) (int, *types.NewAPIError) {
 	userID := c.GetInt(common.CommunityWalletUserKey)
 	if userID <= 0 || info == nil || userID != info.UserId {
-		return nil
+		return 0, nil
 	}
-	reason, host := validateCommunityImageResult(body)
+	count, reason, host := validateCommunityImageResult(body)
 	if reason == "" {
-		return nil
+		return count, nil
 	}
-	return RejectCommunityImageResult(c, reason, host)
+	return 0, RejectCommunityImageResult(c, reason, host)
 }
 
 // RejectCommunityImageResult releases the reservation via the normal failure path.
@@ -57,7 +57,7 @@ func CommunityImageSourceFailure(value string, inline bool) (string, string) {
 	return "", ""
 }
 
-func validateCommunityImageResult(body []byte) (string, string) {
+func validateCommunityImageResult(body []byte) (int, string, string) {
 	data := ojson.GetBytesNoCopy(body, "data")
 	var items []ojson.Result
 	if data.IsObject() {
@@ -65,16 +65,16 @@ func validateCommunityImageResult(body []byte) (string, string) {
 	} else if data.IsArray() {
 		items = data.Array()
 	} else if data.Exists() && data.Type != ojson.Null {
-		return "invalid_image_data", ""
+		return 0, "invalid_image_data", ""
 	}
 	if len(items) > MaxCommunityImageResults {
-		return "image_count_exceeded", ""
+		return 0, "image_count_exceeded", ""
 	}
 	seen := make(map[string]bool)
 	count := 0
 	for _, item := range items {
 		if !item.IsObject() {
-			return "invalid_image_item", ""
+			return 0, "invalid_image_item", ""
 		}
 		source := item.Get("url")
 		if source.Type == ojson.String {
@@ -86,13 +86,13 @@ func validateCommunityImageResult(body []byte) (string, string) {
 			continue
 		}
 		if inline.Exists() && inline.Type != ojson.Null && inline.Type != ojson.String {
-			return "invalid_image_base64", ""
+			return 0, "invalid_image_base64", ""
 		}
 		if source.Type != ojson.String || source.Str == "" {
-			return "missing_usable_image", ""
+			return 0, "missing_usable_image", ""
 		}
 		if reason, host := communityImageURLFailure(source.Str); reason != "" {
-			return reason, host
+			return 0, reason, host
 		}
 		count++
 	}
@@ -100,26 +100,26 @@ func validateCommunityImageResult(body []byte) (string, string) {
 	urls := ojson.GetBytesNoCopy(body, "image_urls")
 	if urls.Exists() {
 		if !urls.IsArray() || len(urls.Array()) > MaxCommunityImageResults {
-			return "invalid_image_urls", ""
+			return 0, "invalid_image_urls", ""
 		}
 		for _, source := range urls.Array() {
 			if source.Type != ojson.String || source.Str == "" {
-				return "invalid_image_url", ""
+				return 0, "invalid_image_url", ""
 			}
 			if seen[source.Str] {
 				continue
 			}
 			if reason, host := communityImageURLFailure(source.Str); reason != "" {
-				return reason, host
+				return 0, reason, host
 			}
 			seen[source.Str] = true
 			count++
 		}
 	}
 	if count == 0 || count > MaxCommunityImageResults {
-		return "invalid_image_count", ""
+		return 0, "invalid_image_count", ""
 	}
-	return "", ""
+	return count, "", ""
 }
 
 func communityImageURLFailure(raw string) (string, string) {

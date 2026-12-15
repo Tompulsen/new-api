@@ -237,6 +237,19 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 	}
 	pick := buttonRequest(parent.ID, "upsample1")
 	const picked = `{"task_id":"private-pick","buttons":["amx1_0","amx1_1","amx1_2","amx1_3","amx1_4","amx1_5","amx1_6","amx1_7","amx1_8","amx1_9"],"data":[{"url":"https://images.example/single"}]}`
+	extendedPick := strings.Replace(picked, `"amx1_9"`, `"amx1_9","amx1_10","amx1_11","amx1_12","amx1_13","amx1_14"`, 1)
+	t.Run("admin summary distinguishes an extended single pick without logging private values", func(t *testing.T) {
+		c, rec := midjourneyContext(t, pick, "application/json")
+		c.Set(common.CommunityWalletUserKey, 43)
+		info := midjourneyInfo(t, c)
+		info.ImageTiming = &relaycommon.ImageRelayTiming{}
+		_, err := openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(extendedPick))})
+		require.Nil(t, err)
+		summary, marshalErr := common.Marshal(info.ImageTiming.Midjourney)
+		require.NoError(t, marshalErr)
+		assert.JSONEq(t, `{"action":"upsample1","images":1,"returned":15,"available":2,"decision":"indexed_pick"}`, string(summary))
+		assert.NotContains(t, rec.Body.String(), "indexed_pick")
+	})
 	for _, tc := range []struct{ generation, button, tier string }{
 		{input, "upsample1", "hd_relax"},
 		{`{"model":"Midjourney","prompt":"cat","version":"7","mode":"fast"}`, "upsample2", "hd_fast"},
@@ -269,6 +282,10 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		for _, tc := range []struct{ version, pick, response, subtle string }{
 			{`"version":"8.2"`, "upsample4", single, "upscale_subtle"},
 			{`"version":"7"`, "upsample2", picked, "amx1_0"},
+			{`"version":"7"`, "upsample4", extendedPick, "upscale_subtle"},
+			{`"size":"auto"`, "upsample2", extendedPick, "upscale_subtle"},
+			{`"version":"8.2"`, "upsample4", `{"task_id":"private-pick","image_urls":["https://images.example/single"]}`, "upscale_subtle"},
+			{`"version":"7"`, "upsample4", strings.Replace(picked, `"data":`, `"image_urls":["https://images.example/single"],"data":`, 1), "amx1_0"},
 			{`"niji_version":"7"`, "upsample3", picked, "upscale_subtle"},
 			{`"size":"auto"`, "upsample1", strings.Replace(single, `[]`, `["amx1_5"]`, 1), "upscale_subtle"},
 		} {
@@ -290,6 +307,8 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 				_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
 				require.NoError(t, err)
 				require.Equal(t, "hd_relax", trace.MatchedTier)
+				hdResult := strings.Replace(extendedPick, "private-pick", "private-hd", 1)
+				require.Empty(t, relayAs(buttonRequest(child.ID, button), hdResult, 43).Buttons)
 			}
 		}
 		mixed := strings.Replace(single, `[]`, `["pan_left","upscale_subtle"]`, 1)
@@ -306,7 +325,7 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 			strings.Replace(single, "private-pick", "private-grid", 1),
 			strings.Replace(single, `"private-pick"`, `""`, 1),
 			strings.Replace(grid, "private-grid", "another-grid", 1),
-			strings.Replace(picked, `"amx1_9"`, `"amx1_9","amx1_10","amx1_11","amx1_12","amx1_13","amx1_14"`, 1),
+			strings.Replace(extendedPick, `"data":`, `"image_urls":["https://images.example/other"],"data":`, 1),
 			strings.Replace(single, `"data":`, `"image_urls":["https://images.example/1"],"data":`, 1),
 			strings.Replace(picked, `"data":[`, `"data":[{"url":"https://images.example/2"},`, 1),
 		} {
@@ -317,7 +336,7 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 	require.Empty(t, relayResult(buttonRequest(parent.ID, "variation2"), picked).Buttons)
 	require.Empty(t, relayResult(pick, strings.Replace(picked, "amx1_9", "amx1_8", 1)).Buttons)
 	require.Empty(t, relayResult(pick, strings.Replace(picked, "private-pick", "private-grid", 1)).Buttons)
-	require.Empty(t, relayResult(pick, strings.Replace(picked, `"amx1_9"`, `"amx1_9","amx1_10","amx1_11","amx1_12","amx1_13","amx1_14"`, 1)).Buttons)
+	require.Empty(t, relayResult(pick, extendedPick).Buttons)
 	require.Empty(t, relayResult(pick, grid).Buttons, "a picked image is not another initial grid")
 	require.Empty(t, relayResult(input, strings.Replace(grid, "amx1_8", "amx1_7", 1)).Buttons)
 	require.Empty(t, relayResult(input, strings.Replace(grid, `"amx1_4","amx1_5"`, `"amx1_5","amx1_4"`, 1)).Buttons)

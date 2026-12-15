@@ -60,37 +60,48 @@ func indexedMidjourneyButtons(buttons []string, count int) bool {
 
 // ResolveResultButtons translates only complete layouts on the expected
 // result type. Named buttons pass through to the task's normal allowlist.
-func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyImageTask, community, single bool) {
+func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyImageTask, community, single bool) string {
 	task.V7 = mj.V7
 	switch mj.Button {
 	case "upsample1", "upsample2", "upsample3", "upsample4":
-		if task.ID == mj.JSON["task_id"] || community && !single {
-			return
+		if task.ID == mj.JSON["task_id"] {
+			return "same_task"
 		}
-		// A grid or an HD result is not an eligible single pick, even when
-		// the provider returns one preview image instead of separate tiles.
-		task.CommunityPick = community && !indexedMidjourneyButtons(task.Buttons, len(midjourneyGridButtons)) &&
-			!indexedMidjourneyButtons(task.Buttons, 15) && !slices.ContainsFunc(task.Buttons, func(name string) bool {
-			return strings.HasPrefix(name, "upsample") || strings.HasPrefix(name, "variation")
-		})
+		if community && !single {
+			return "multiple_images"
+		}
+		// Picks and HD results can share a button layout. The action above
+		// distinguishes them; still exclude a grid returned as one preview.
+		if indexedMidjourneyButtons(task.Buttons, len(midjourneyGridButtons)) ||
+			slices.ContainsFunc(task.Buttons, func(name string) bool {
+				return strings.HasPrefix(name, "upsample") || strings.HasPrefix(name, "variation")
+			}) {
+			return "grid_preview"
+		}
+		task.CommunityPick = community
 		if mj.V7 && indexedMidjourneyButtons(task.Buttons, 10) {
-			// Only slot zero on a V7 pick is verified. HD results have a
-			// different layout, even though they use the same slot names.
+			// Do not guess slot meanings for other layouts or versions.
 			task.IndexedUpscale = true
 			task.Buttons = []string{"upscale_subtle"}
+			return "v7_indexed_subtle"
 		}
-		return
+		if len(task.Buttons) > 0 && indexedMidjourneyButtons(task.Buttons, len(task.Buttons)) {
+			return "indexed_pick"
+		}
+		return "single_pick"
 	case "pan_left", "pan_right", "pan_up", "pan_down", "zoom_out_2", "zoom_out_1_5":
 		// Pan and zoom can switch model versions on the resulting grid.
 		task.V7 = false
 	case "", "reroll", "variation1", "variation2", "variation3", "variation4", "low_variation", "high_variation":
 	default:
-		return
+		return "provider_only"
 	}
 	if indexedMidjourneyButtons(task.Buttons, len(midjourneyGridButtons)) {
 		task.IndexedGrid = true
 		task.Buttons = slices.Clone(midjourneyGridButtons)
+		return "indexed_grid"
 	}
+	return "provider_only"
 }
 
 var midjourneyNumbers = map[string][2]uint64{

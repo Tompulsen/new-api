@@ -61,12 +61,13 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	if embedded := service.EmbeddedUpstreamError(responseBody); embedded != nil {
 		return nil, embedded
 	}
-	if invalid := communityImageResultError(c, info, responseBody); invalid != nil {
+	communityCount, invalid := communityImageResultCount(c, info, responseBody)
+	if invalid != nil {
 		return nil, invalid
 	}
 
 	if info.OriginModelName == service.MidjourneyImageModel {
-		responseBody, err = midjourneyImageResult(c, info, responseBody)
+		responseBody, err = midjourneyImageResult(c, info, responseBody, communityCount)
 		if err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
@@ -105,7 +106,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	return &usageResp.Usage, nil
 }
 
-func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []byte, communityCount int) ([]byte, error) {
 	var result struct {
 		Created   json.RawMessage `json:"created,omitempty"`
 		Data      json.RawMessage `json:"data,omitempty"`
@@ -119,13 +120,15 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 	if mj == nil || common.Unmarshal(body, &result) != nil {
 		return nil, fmt.Errorf("invalid Midjourney response")
 	}
-	imageCount := openaiImageResponseCount(body)
-	if imageCount == 0 {
-		if reason, _ := validateCommunityImageResult(body); reason != "" {
+	// Only authenticated community requests have a validated delivery count.
+	community := communityCount > 0
+	if !community && openaiImageResponseCount(body) == 0 {
+		if _, reason, _ := validateCommunityImageResult(body); reason != "" {
 			return nil, fmt.Errorf("missing Midjourney image")
 		}
 	}
 	result.Mode = mj.Mode
+	returned, decision := len(result.Buttons), "missing_task"
 	if result.TaskID == "" {
 		result.Buttons = nil
 	} else {
@@ -135,14 +138,21 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 			AutoGroup: common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
 			Mode:      mj.Mode, Buttons: result.Buttons,
 		}
-		community := info.UserId > 0 && c.GetInt(common.CommunityWalletUserKey) == info.UserId
-		single := imageCount == 1 && !ojson.GetBytesNoCopy(body, "data.1").Exists() && !ojson.GetBytesNoCopy(body, "image_urls.0").Exists()
-		mj.ResolveResultButtons(&task, community, single)
+		decision = mj.ResolveResultButtons(&task, community, communityCount == 1)
 		token, err := task.Seal()
 		if err != nil {
 			return nil, err
 		}
 		result.TaskID, result.Buttons = token, task.AvailableButtons(community)
+	}
+	if community && info.ImageTiming != nil {
+		action := mj.Button
+		if action == "" {
+			action = "generate"
+		}
+		info.ImageTiming.Midjourney = &relaycommon.MidjourneyResultSummary{
+			Action: action, Images: communityCount, Returned: returned, Available: len(result.Buttons), Decision: decision,
+		}
 	}
 	return common.Marshal(result)
 }

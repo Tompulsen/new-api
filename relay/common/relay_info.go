@@ -1023,12 +1023,22 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 // ImageRelayTiming records cumulative milliseconds since the relay started.
 // A new attempt replaces the previous one. Unreached milestones are omitted.
 type ImageRelayTiming struct {
-	RequestMS  int64  `json:"request_ms"`
-	HeadersMS  *int64 `json:"headers_ms,omitempty"`
-	BodyMS     *int64 `json:"body_ms,omitempty"`
-	VerifiedMS *int64 `json:"verified_ms,omitempty"`
-	WriteMS    *int64 `json:"write_ms,omitempty"`
-	BodyBytes  int    `json:"body_bytes"`
+	RequestMS  int64                    `json:"request_ms"`
+	HeadersMS  *int64                   `json:"headers_ms,omitempty"`
+	BodyMS     *int64                   `json:"body_ms,omitempty"`
+	VerifiedMS *int64                   `json:"verified_ms,omitempty"`
+	WriteMS    *int64                   `json:"write_ms,omitempty"`
+	BodyBytes  int                      `json:"body_bytes"`
+	Midjourney *MidjourneyResultSummary `json:"midjourney,omitempty"`
+}
+
+// Only retain counts and local classifications in the admin timing log.
+type MidjourneyResultSummary struct {
+	Action    string `json:"action"`
+	Images    int    `json:"images"`
+	Returned  int    `json:"returned"`
+	Available int    `json:"available"`
+	Decision  string `json:"decision"`
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {
