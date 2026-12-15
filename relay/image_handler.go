@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -204,7 +205,11 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 	}
-	if jsonData != nil {
+	split := imageCount > 1 && mj == nil && openai.SplitCommunityImages(c, info)
+	if split && imageCount > openai.MaxCommunityImageResults {
+		return types.NewErrorWithStatusCode(errors.New("too many community images"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if jsonData != nil && !split {
 		if mj == nil {
 			logger.LogDebug(c, "image request body: %s", jsonData)
 		}
@@ -225,9 +230,23 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if !info.IsStream && !info.StartTime.IsZero() {
 		info.ImageTiming = &relaycommon.ImageRelayTiming{RequestMS: time.Since(info.StartTime).Milliseconds()}
 	}
-	resp, err := adaptor.DoRequest(c, info, requestBody)
-	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+	var resp any
+	var delivered int64
+	if split {
+		// Never replay a partially dispatched batch on another channel.
+		service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
+			ChannelId: info.ChannelId, Source: taskdto.PinSourceOriginTask, Rank: taskdto.PinRankOriginTask, RetryMode: taskdto.PinRetrySingleAttempt,
+		})
+		resp, delivered, newAPIError = openai.DoCommunityImageBatch(c, info, adaptor, jsonData, requestBody)
+		if newAPIError != nil {
+			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+			return newAPIError
+		}
+	} else {
+		resp, err = adaptor.DoRequest(c, info, requestBody)
+		if err != nil {
+			return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		}
 	}
 	var httpResp *http.Response
 	if resp != nil {
@@ -262,6 +281,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		return newAPIError
 	}
 
+	if split {
+		// A URL and an inline image from independent calls are two paid outputs.
+		info.UpdateImageCount(delivered)
+	}
 	// The log content shows the settled count: the count the handler derived
 	// from the upstream response when it did, otherwise the reserved quantity.
 	imageN := info.RequestedImageCount()

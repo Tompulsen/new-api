@@ -344,6 +344,7 @@ const SENSITIVE_FORM_FIELDS = [
   'tls_insecure_skip_verify',
   'pass_through_body_enabled',
   'responses_websocket_enabled',
+  'split_community_images',
   'video_request_format',
   'system_prompt',
   'system_prompt_override',
@@ -2105,6 +2106,32 @@ export function ChannelMutateDrawer({
             <Switch
               disabled={sensitiveLocked}
               checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const splitImageField = currentType === 1 && (
+    <FormField
+      control={form.control}
+      name='split_community_images'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between gap-4 px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Generate community images separately')}</FormLabel>
+            <FormDescription>
+              {t(
+                'For providers that return only one image per request. Combines results into one reply for non-streaming community requests billed per image. Requires body passthrough to be off.'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked || isSubmitting}
+              checked={field.value === true}
               onCheckedChange={field.onChange}
             />
           </FormControl>
@@ -5055,6 +5082,7 @@ export function ChannelMutateDrawer({
                 <VideoRequestFormatSetting
                   disabled={sensitiveLocked || isSubmitting}
                 />
+                {splitImageField}
                 {formatFields}
                 {ollamaOpenAIChatFields}
                 {thinkingFields}

@@ -67,7 +67,7 @@ jobs:
       - name: Verify community image results and failure refunds
         run: |
           go test ./relay/channel/openai -run "^TestCommunityImageResult" -count=1 -v
-          go test ./relay -run "^TestCommunityImageFailureRefunds" -count=1 -v
+          go test ./relay -run "^TestCommunityImageFailureRefunds|^TestCommunityImageBatch" -count=1 -v
           go test ./i18n -count=1
           cd relaykit
           GOWORK=off go build ./...

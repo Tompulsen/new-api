@@ -374,7 +374,8 @@ func signUpstreamRequest(adaptor any, c *gin.Context, info *common.RelayInfo, me
 	return nil
 }
 
-func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {
+// NewAPIRequest builds the configured upstream request before dispatch.
+func NewAPIRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Request, error) {
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
@@ -396,6 +397,14 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		return nil, err
 	}
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {
+	req, err := NewAPIRequest(a, c, info, requestBody)
+	if err != nil {
 		return nil, err
 	}
 	resp, err := doRequest(c, req, info)

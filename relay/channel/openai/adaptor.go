@@ -542,8 +542,12 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 
 		// 写入所有非文件字段
 		if mf != nil {
+			split := request.N != nil && *request.N > 1 && SplitCommunityImages(c, info)
+			if split {
+				writer.WriteField("n", "1")
+			}
 			for key, values := range mf.Value {
-				if key == "model" {
+				if key == "model" || (split && key == "n") {
 					continue
 				}
 				for _, value := range values {

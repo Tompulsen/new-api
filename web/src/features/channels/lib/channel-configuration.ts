@@ -69,6 +69,7 @@ const CONFIGURATION_BLOCKS = {
       'thinking_to_content',
       'pass_through_body_enabled',
       'responses_websocket_enabled',
+      'split_community_images',
       'video_request_format',
       'ollama_openai_chat',
       'system_prompt',
@@ -173,6 +174,7 @@ export function getChannelConfigurationState(
       hasConfiguredJson(values.header_override),
     requestProcessing: Boolean(
       (values.type === 1 && values.force_format) ||
+      (values.type === 1 && values.split_community_images) ||
       values.thinking_to_content ||
       (values.type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
         values.pass_through_body_enabled) ||
