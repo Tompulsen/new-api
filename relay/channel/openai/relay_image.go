@@ -120,12 +120,16 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 	if mj == nil || common.Unmarshal(body, &result) != nil {
 		return nil, fmt.Errorf("invalid Midjourney response")
 	}
-	// Only authenticated community requests have a validated delivery count.
+	// Validate direct responses for pick detection too, without applying the
+	// community delivery policy to otherwise valid direct image responses.
 	community := communityCount > 0
-	if !community && openaiImageResponseCount(body) == 0 {
-		if _, reason, _ := validateCommunityImageResult(body); reason != "" {
+	single := communityCount == 1
+	if !community {
+		count, reason, _ := validateCommunityImageResult(body)
+		if reason != "" && openaiImageResponseCount(body) == 0 {
 			return nil, fmt.Errorf("missing Midjourney image")
 		}
+		single = reason == "" && count == 1
 	}
 	result.Mode = mj.Mode
 	returned, decision := len(result.Buttons), "missing_task"
@@ -138,7 +142,7 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 			AutoGroup: common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
 			Mode:      mj.Mode, Buttons: result.Buttons,
 		}
-		decision = mj.ResolveResultButtons(&task, community, communityCount == 1)
+		decision = mj.ResolveResultButtons(&task, community, single)
 		token, err := task.Seal()
 		if err != nil {
 			return nil, err

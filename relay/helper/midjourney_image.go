@@ -46,6 +46,15 @@ var midjourneyGridButtons = []string{
 	"variation1", "variation2", "variation3", "variation4",
 }
 
+// Verified against a single pick. Holes are unverified or unavailable actions;
+// filtering the visible buttons must never change the provider slot number.
+var midjourneyPickButtons = [15]string{
+	0: "upscale_subtle",
+	2: "low_variation", 3: "high_variation",
+	5: "zoom_out_2", 6: "zoom_out_1_5",
+	8: "pan_left", 9: "pan_right", 10: "pan_up", 11: "pan_down",
+}
+
 func indexedMidjourneyButtons(buttons []string, count int) bool {
 	if len(buttons) != count {
 		return false
@@ -67,7 +76,7 @@ func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyI
 		if task.ID == mj.JSON["task_id"] {
 			return "same_task"
 		}
-		if community && !single {
+		if !single {
 			return "multiple_images"
 		}
 		// Picks and HD results can share a button layout. The action above
@@ -78,12 +87,15 @@ func (mj *MidjourneyImageRequest) ResolveResultButtons(task *service.MidjourneyI
 			}) {
 			return "grid_preview"
 		}
-		task.CommunityPick = community
-		if mj.V7 && indexedMidjourneyButtons(task.Buttons, 10) {
-			// Do not guess slot meanings for other layouts or versions.
-			task.IndexedUpscale = true
-			task.Buttons = []string{"upscale_subtle"}
-			return "v7_indexed_subtle"
+		if (community || mj.V7) && indexedMidjourneyButtons(task.Buttons, len(midjourneyPickButtons)) {
+			task.IndexedPick = true
+			task.Buttons = nil
+			for _, action := range midjourneyPickButtons {
+				if action != "" && (community || action == "upscale_subtle") {
+					task.Buttons = append(task.Buttons, action)
+				}
+			}
+			return "indexed_pick_actions"
 		}
 		if len(task.Buttons) > 0 && indexedMidjourneyButtons(task.Buttons, len(task.Buttons)) {
 			return "indexed_pick"
@@ -181,15 +193,17 @@ func validateMidjourneyImage(c *gin.Context, req *dto.ImageRequest, relayMode in
 			return errors.New("invalid Midjourney task or button")
 		}
 		mj.Mode, mj.Button, mj.V7 = task.Mode, button, task.V7
-		if task.IndexedGrid {
+		if task.IndexedGrid || task.IndexedPick {
 			// Preserve the canonical button for billing; only translate the wire value.
-			index := slices.Index(midjourneyGridButtons, button)
+			layout := midjourneyGridButtons
+			if task.IndexedPick {
+				layout = midjourneyPickButtons[:]
+			}
+			index := slices.Index(layout, button)
 			if index < 0 {
-				return errors.New("invalid Midjourney grid button")
+				return errors.New("invalid Midjourney indexed button")
 			}
 			button = "amx1_" + strconv.Itoa(index)
-		} else if task.IndexedUpscale && button == "upscale_subtle" {
-			button = "amx1_0"
 		}
 		mj.JSON = map[string]any{"model": req.Model, "task_id": task.ID, "button": button}
 	} else {

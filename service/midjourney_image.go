@@ -32,25 +32,27 @@ type MidjourneyImageTask struct {
 	Buttons   []string `json:"b"`
 	// Keep opaque button layouts and the original V7 selection in the sealed
 	// task. Older grids without version evidence still allow their U/V actions.
-	IndexedGrid    bool `json:"i,omitempty"`
-	V7             bool `json:"v7,omitempty"`
-	IndexedUpscale bool `json:"h,omitempty"`
-	CommunityPick  bool `json:"p,omitempty"`
+	IndexedGrid bool `json:"i,omitempty"`
+	V7          bool `json:"v7,omitempty"`
+	IndexedPick bool `json:"up,omitempty"`
+	// Old "h" handles assumed a different (ten-slot) layout. The old "p"
+	// flag signalled a community pick, not support for any particular action.
+	LegacyIndexedUpscale bool `json:"h,omitempty"`
 }
 
-// AvailableButtons keeps community attempts separate from the controls the
-// provider actually advertised. A legacy task never acquires the new flag.
+// The same allowlist controls both the response and subsequent requests.
+// Keep the direct API's version restriction on indexed actions.
 func (task *MidjourneyImageTask) AvailableButtons(community bool) []string {
-	if !task.CommunityPick || !community {
-		return task.Buttons
+	if task.LegacyIndexedUpscale {
+		return nil
 	}
-	buttons := slices.Clone(task.Buttons)
-	for _, name := range []string{"upscale_subtle", "upscale_creative"} {
-		if !slices.Contains(buttons, name) {
-			buttons = append(buttons, name)
+	if task.IndexedPick && !community {
+		if task.V7 && slices.Contains(task.Buttons, "upscale_subtle") {
+			return []string{"upscale_subtle"}
 		}
+		return nil
 	}
-	return buttons
+	return task.Buttons
 }
 
 func midjourneyTaskCipher() (cipher.AEAD, error) {
@@ -66,7 +68,7 @@ func midjourneyTaskCipher() (cipher.AEAD, error) {
 }
 
 // Seal returns a portable task handle, valid across replicas sharing CRYPTO_SECRET.
-// Keep only canonical provider names in Buttons; community attempts are scoped separately.
+// Keep only canonical action names in Buttons.
 func (task *MidjourneyImageTask) Seal() (string, error) {
 	if task.UserID <= 0 || task.ChannelID <= 0 || strings.TrimSpace(task.ID) == "" || len(task.ID) > 2048 ||
 		task.Group == "" || (task.Group == "auto") != (task.AutoGroup != "") {

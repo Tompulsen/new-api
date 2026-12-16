@@ -236,19 +236,80 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		require.Error(t, err)
 	}
 	pick := buttonRequest(parent.ID, "upsample1")
-	const picked = `{"task_id":"private-pick","buttons":["amx1_0","amx1_1","amx1_2","amx1_3","amx1_4","amx1_5","amx1_6","amx1_7","amx1_8","amx1_9"],"data":[{"url":"https://images.example/single"}]}`
-	extendedPick := strings.Replace(picked, `"amx1_9"`, `"amx1_9","amx1_10","amx1_11","amx1_12","amx1_13","amx1_14"`, 1)
+	const shortPick = `{"task_id":"private-pick","buttons":["amx1_0","amx1_1","amx1_2","amx1_3","amx1_4","amx1_5","amx1_6","amx1_7","amx1_8","amx1_9"],"data":[{"url":"https://images.example/single"}]}`
+	picked := strings.Replace(shortPick, `"amx1_9"`, `"amx1_9","amx1_10","amx1_11","amx1_12","amx1_13","amx1_14"`, 1)
+	communityButtons := []string{"upscale_subtle", "low_variation", "high_variation", "zoom_out_2", "zoom_out_1_5", "pan_left", "pan_right", "pan_up", "pan_down"}
+	t.Run("single pick variations pan and zoom keep their original slots and return a new grid", func(t *testing.T) {
+		child := relayAs(pick, picked, 43)
+		require.Equal(t, communityButtons, child.Buttons)
+		for _, item := range []struct{ button, wire string }{
+			{"low_variation", "amx1_2"}, {"high_variation", "amx1_3"},
+			{"zoom_out_2", "amx1_5"}, {"zoom_out_1_5", "amx1_6"},
+			{"pan_left", "amx1_8"}, {"pan_right", "amx1_9"}, {"pan_up", "amx1_10"}, {"pan_down", "amx1_11"},
+		} {
+			action := buttonRequest(child.ID, item.button)
+			c, _ := midjourneyContext(t, action, "application/json")
+			_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+			require.Error(t, err, "direct calls cannot inherit community actions from a V7 pick")
+			c, _ = midjourneyContext(t, action, "application/json")
+			c.Set(common.CommunityWalletUserKey, 43)
+			info := midjourneyInfo(t, c)
+			require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-pick", "button": item.wire}, helper.MidjourneyImage(c).JSON)
+			require.Equal(t, item.button, helper.MidjourneyImage(c).Button)
+			_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+			require.NoError(t, err)
+			require.Equal(t, "relax", trace.MatchedTier)
+			next := relayAs(action, strings.Replace(grid, "private-grid", "extended-grid", 1), 43)
+			require.Equal(t, parent.Buttons, next.Buttons)
+			c, _ = midjourneyContext(t, buttonRequest(next.ID, "upsample2"), "application/json")
+			c.Set(common.CommunityWalletUserKey, 43)
+			midjourneyInfo(t, c)
+			require.Equal(t, "extended-grid", helper.MidjourneyImage(c).JSON["task_id"])
+		}
+	})
+	t.Run("U2 only offers actions accepted by the original 15-button pick", func(t *testing.T) {
+		for _, tc := range []struct{ name, generation, tier string }{
+			{"auto", `{"model":"Midjourney","prompt":"cat","mode":"relax"}`, "hd_relax"},
+			{"V7", `{"model":"Midjourney","prompt":"cat","version":"7","mode":"fast"}`, "hd_fast"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gridTask := relayAs(tc.generation, grid, 43)
+				child := relayAs(buttonRequest(gridTask.ID, "upsample2"), picked, 43)
+				require.Equal(t, communityButtons, child.Buttons)
+				hd := buttonRequest(child.ID, "upscale_subtle")
+				c, _ := midjourneyContext(t, hd, "application/json")
+				c.Set(common.CommunityWalletUserKey, 43)
+				info := midjourneyInfo(t, c)
+				assert.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-pick", "button": "amx1_0"}, helper.MidjourneyImage(c).JSON)
+				_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
+				require.NoError(t, err)
+				assert.Equal(t, tc.tier, trace.MatchedTier)
+				assert.Empty(t, relayAs(hd, strings.Replace(picked, "private-pick", "private-hd", 1), 43).Buttons)
+				for _, action := range []string{"upscale_creative", "reroll", "amx1_0", "amx1_1", "amx1_9", "amx1_14"} {
+					c, _ = midjourneyContext(t, buttonRequest(child.ID, action), "application/json")
+					c.Set(common.CommunityWalletUserKey, 43)
+					_, err = helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+					assert.Error(t, err, "must reject %s before submission", action)
+				}
+				if tc.name == "auto" {
+					direct, _ := midjourneyContext(t, hd, "application/json")
+					_, err = helper.GetAndValidOpenAIImageRequest(direct, relayconstant.RelayModeImagesGenerations)
+					assert.Error(t, err, "direct requests must not inherit community-only actions")
+				}
+			})
+		}
+	})
 	t.Run("admin summary distinguishes an extended single pick without logging private values", func(t *testing.T) {
 		c, rec := midjourneyContext(t, pick, "application/json")
 		c.Set(common.CommunityWalletUserKey, 43)
 		info := midjourneyInfo(t, c)
 		info.ImageTiming = &relaycommon.ImageRelayTiming{}
-		_, err := openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(extendedPick))})
+		_, err := openai.OpenaiImageHandler(c, info, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(picked))})
 		require.Nil(t, err)
 		summary, marshalErr := common.Marshal(info.ImageTiming.Midjourney)
 		require.NoError(t, marshalErr)
-		assert.JSONEq(t, `{"action":"upsample1","images":1,"returned":15,"available":2,"decision":"indexed_pick"}`, string(summary))
-		assert.NotContains(t, rec.Body.String(), "indexed_pick")
+		assert.JSONEq(t, fmt.Sprintf(`{"action":"upsample1","images":1,"returned":15,"available":%d,"decision":"indexed_pick_actions"}`, len(communityButtons)), string(summary))
+		assert.NotContains(t, rec.Body.String(), "indexed_pick_actions")
 	})
 	for _, tc := range []struct{ generation, button, tier string }{
 		{input, "upsample1", "hd_relax"},
@@ -277,42 +338,21 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		otherGrid := relayResult(strings.Replace(input, `"version":"7"`, other, 1), grid)
 		require.Empty(t, relayResult(buttonRequest(otherGrid.ID, "upsample2"), picked).Buttons)
 	}
-	t.Run("community offers both upscales on a new single pick", func(t *testing.T) {
+	t.Run("community only offers confirmed or named actions on a single pick", func(t *testing.T) {
 		const single = `{"task_id":"private-pick","buttons":[],"data":[{"url":"https://images.example/single"}]}`
-		for _, tc := range []struct{ version, pick, response, subtle string }{
-			{`"version":"8.2"`, "upsample4", single, "upscale_subtle"},
-			{`"version":"7"`, "upsample2", picked, "amx1_0"},
-			{`"version":"7"`, "upsample4", extendedPick, "upscale_subtle"},
-			{`"size":"auto"`, "upsample2", extendedPick, "upscale_subtle"},
-			{`"version":"8.2"`, "upsample4", `{"task_id":"private-pick","image_urls":["https://images.example/single"]}`, "upscale_subtle"},
-			{`"version":"7"`, "upsample4", strings.Replace(picked, `"data":`, `"image_urls":["https://images.example/single"],"data":`, 1), "amx1_0"},
-			{`"niji_version":"7"`, "upsample3", picked, "upscale_subtle"},
-			{`"size":"auto"`, "upsample1", strings.Replace(single, `[]`, `["amx1_5"]`, 1), "upscale_subtle"},
+		for _, response := range []string{
+			strings.Replace(picked, `"data":`, `"image_urls":["https://images.example/single"],"data":`, 1),
+			strings.Replace(picked, `"data":[{"url":"https://images.example/single"}]`, `"image_urls":["https://images.example/single"]`, 1),
 		} {
-			gridTask := relayAs(strings.Replace(input, `"version":"7"`, tc.version, 1), grid, 43)
-			child := relayAs(buttonRequest(gridTask.ID, tc.pick), tc.response, 43)
-			require.Equal(t, []string{"upscale_subtle", "upscale_creative"}, child.Buttons, tc.version)
-			direct, _ := midjourneyContext(t, buttonRequest(child.ID, "upscale_creative"), "application/json")
-			_, err := helper.GetAndValidOpenAIImageRequest(direct, relayconstant.RelayModeImagesGenerations)
-			require.Error(t, err, "community-only controls must not be usable by direct API requests")
-			for _, button := range child.Buttons {
-				wire := button
-				if button == "upscale_subtle" {
-					wire = tc.subtle
-				}
-				c, _ := midjourneyContext(t, buttonRequest(child.ID, button), "application/json")
-				c.Set(common.CommunityWalletUserKey, 43)
-				info := midjourneyInfo(t, c)
-				require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-pick", "button": wire}, helper.MidjourneyImage(c).JSON)
-				_, trace, err := billingexpr.RunExprWithRequest(midjourneyTiers, billingexpr.TokenParams{}, *info.BillingRequestInput)
-				require.NoError(t, err)
-				require.Equal(t, "hd_relax", trace.MatchedTier)
-				hdResult := strings.Replace(extendedPick, "private-pick", "private-hd", 1)
-				require.Empty(t, relayAs(buttonRequest(child.ID, button), hdResult, 43).Buttons)
-			}
+			child := relayAs(pick, response, 43)
+			require.Equal(t, communityButtons, child.Buttons)
+		}
+		for _, response := range []string{single, shortPick, strings.Replace(single, `[]`, `["amx1_5"]`, 1),
+			strings.Replace(picked, `"amx1_13","amx1_14"`, `"amx1_14","amx1_13"`, 1)} {
+			require.Empty(t, relayAs(pick, response, 43).Buttons)
 		}
 		mixed := strings.Replace(single, `[]`, `["pan_left","upscale_subtle"]`, 1)
-		require.Equal(t, []string{"pan_left", "upscale_subtle", "upscale_creative"}, relayAs(pick, mixed, 43).Buttons)
+		require.Equal(t, []string{"pan_left", "upscale_subtle"}, relayAs(pick, mixed, 43).Buttons)
 		require.Empty(t, relayAs(pick, single, 44).Buttons)
 		require.Empty(t, relayResult(pick, single).Buttons)
 		legacy := relayResult(pick, single)
@@ -320,23 +360,32 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		c.Set(common.CommunityWalletUserKey, 43)
 		_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
 		require.Error(t, err, "old tasks must not acquire new paid actions")
+		oldPick := service.MidjourneyImageTask{ID: "old-pick", UserID: 43, ChannelID: 8, Group: "default", Mode: "fast",
+			V7: true, LegacyIndexedUpscale: true, Buttons: []string{"upscale_subtle"}}
+		oldToken, err := oldPick.Seal()
+		require.NoError(t, err)
+		c, _ = midjourneyContext(t, buttonRequest(oldToken, "upscale_subtle"), "application/json")
+		c.Set(common.CommunityWalletUserKey, 43)
+		_, err = helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		require.Error(t, err, "a legacy ten-slot token cannot authorize the new mapping")
 		require.Empty(t, relayAs(buttonRequest(parent.ID, "variation1"), single, 43).Buttons)
 		for _, invalid := range []string{
 			strings.Replace(single, "private-pick", "private-grid", 1),
 			strings.Replace(single, `"private-pick"`, `""`, 1),
 			strings.Replace(grid, "private-grid", "another-grid", 1),
-			strings.Replace(extendedPick, `"data":`, `"image_urls":["https://images.example/other"],"data":`, 1),
+			strings.Replace(picked, `"data":`, `"image_urls":["https://images.example/other"],"data":`, 1),
 			strings.Replace(single, `"data":`, `"image_urls":["https://images.example/1"],"data":`, 1),
 			strings.Replace(picked, `"data":[`, `"data":[{"url":"https://images.example/2"},`, 1),
 		} {
 			require.Empty(t, relayAs(pick, invalid, 43).Buttons)
+			require.Empty(t, relayResult(pick, invalid).Buttons)
 		}
 	})
 	require.Empty(t, relayResult(input, picked).Buttons)
 	require.Empty(t, relayResult(buttonRequest(parent.ID, "variation2"), picked).Buttons)
 	require.Empty(t, relayResult(pick, strings.Replace(picked, "amx1_9", "amx1_8", 1)).Buttons)
 	require.Empty(t, relayResult(pick, strings.Replace(picked, "private-pick", "private-grid", 1)).Buttons)
-	require.Empty(t, relayResult(pick, extendedPick).Buttons)
+	require.Empty(t, relayResult(pick, shortPick).Buttons)
 	require.Empty(t, relayResult(pick, grid).Buttons, "a picked image is not another initial grid")
 	require.Empty(t, relayResult(input, strings.Replace(grid, "amx1_8", "amx1_7", 1)).Buttons)
 	require.Empty(t, relayResult(input, strings.Replace(grid, `"amx1_4","amx1_5"`, `"amx1_5","amx1_4"`, 1)).Buttons)
@@ -407,10 +456,11 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 	task.Buttons = append(task.Buttons, "reroll")
 	fullToken, err := task.Seal()
 	require.NoError(t, err)
-	hdTask := service.MidjourneyImageTask{ID: "private-single", UserID: 43, ChannelID: 8, Group: "default", Mode: "fast", IndexedUpscale: true, Buttons: []string{"upscale_subtle"}}
+	hdTask := service.MidjourneyImageTask{ID: "private-single", UserID: 43, ChannelID: 8, Group: "default", Mode: "fast", V7: true, IndexedPick: true, Buttons: []string{"upscale_subtle"}}
 	hdToken, err := hdTask.Seal()
 	require.NoError(t, err)
-	hdTask.CommunityPick = true
+	hdTask.IndexedPick = false
+	hdTask.Buttons = []string{"upscale_creative"}
 	communityToken, err := hdTask.Seal()
 	require.NoError(t, err)
 	var edit bytes.Buffer
