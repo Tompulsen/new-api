@@ -148,18 +148,37 @@ func GetCommunityLotterySupport(userID int) (*CommunityLotterySupport, error) {
 	if err := LOG_DB.Select("request_id", "other").Where("user_id = ? AND type = ?", userID, LogTypeTopup).Find(&adjustments).Error; err != nil {
 		return nil, err
 	}
+	// Usage logs expire. The retained audit belongs to the operator; the beneficiary
+	// is in op.params.target_user_id. Both records share a request ID.
+	auditQuery := auditLogQuery().
+		Where("category = ? AND action IN ? AND success = ? AND status >= ? AND status < ? AND request_id <> ?",
+			AuditCategoryOperation, []string{"user.quota_add", "user.quota_override"}, true, 200, 300, "").
+		Select("user_id, actor_role, request_id, action, other")
+	switch common.LogDatabaseType() {
+	case common.DatabaseTypeMySQL:
+		auditQuery = auditQuery.Where("JSON_UNQUOTE(JSON_EXTRACT(other, '$.op.params.target_user_id')) = ?", strconv.Itoa(userID))
+	case common.DatabaseTypePostgreSQL:
+		auditQuery = auditQuery.Where("other #>> '{op,params,target_user_id}' = ?", strconv.Itoa(userID))
+	case common.DatabaseTypeClickHouse:
+		auditQuery = auditQuery.Where("toString(other.op.params.target_user_id) = ?", strconv.Itoa(userID))
+	default:
+		auditQuery = auditQuery.Where("CASE WHEN json_valid(other) THEN json_extract(other, '$.op.params.target_user_id') END = ?", userID)
+	}
+	var audits []AuditLog
+	if err := auditQuery.Find(&audits).Error; err != nil {
+		return nil, err
+	}
 	adminQuota := decimal.Zero
 	requests := make(map[string]bool)
-	for _, adjustment := range adjustments {
-		var metadata AuditOther
-		if common.UnmarshalJsonStr(adjustment.Other, &metadata) != nil || metadata.Op == nil || metadata.AdminInfo == nil ||
+	addAdjustment := func(requestID string, metadata AuditOther) {
+		if metadata.Op == nil || metadata.AdminInfo == nil ||
 			metadata.AdminInfo.AdminID <= 0 ||
 			(metadata.AuditInfo != nil && (!metadata.AuditInfo.Success || metadata.AuditInfo.Status >= 400)) ||
 			(metadata.AdminInfo.AdminRole != common.RoleAdminUser && metadata.AdminInfo.AdminRole != common.RoleRootUser) {
-			continue
+			return
 		}
 		if metadata.Op.Action != "user.quota_add" && metadata.Op.Action != "user.quota_override" {
-			continue
+			return
 		}
 		var change struct {
 			TargetUserID *int64 `json:"target_user_id"`
@@ -173,13 +192,28 @@ func GetCommunityLotterySupport(userID int) (*CommunityLotterySupport, error) {
 			*change.To < -common.MaxWalletQuota || *change.To > common.MaxWalletQuota || *change.To <= *change.From ||
 			(metadata.Op.Action == "user.quota_add" && change.Mode != "add") ||
 			(metadata.Op.Action == "user.quota_override" && change.Mode != "override") {
-			continue
+			return
 		}
-		if adjustment.RequestId != "" && requests[adjustment.RequestId] {
-			continue
+		if requestID != "" && requests[requestID] {
+			return
 		}
-		requests[adjustment.RequestId] = true
+		requests[requestID] = true
 		adminQuota = adminQuota.Add(decimal.NewFromInt(*change.To).Sub(decimal.NewFromInt(*change.From)))
+	}
+	for _, audit := range audits {
+		meta := audit.Other
+		if meta.AdminInfo == nil || meta.AdminInfo.AdminID != audit.UserId || meta.AdminInfo.AdminRole != audit.ActorRole ||
+			meta.Op == nil || meta.Op.Action != audit.Action || meta.AuditInfo == nil {
+			continue
+		}
+		addAdjustment(audit.RequestId, meta)
+	}
+	// Older top-ups may only have a beneficiary log.
+	for _, adjustment := range adjustments {
+		var metadata AuditOther
+		if common.UnmarshalJsonStr(adjustment.Other, &metadata) == nil {
+			addAdjustment(adjustment.RequestId, metadata)
+		}
 	}
 	adminFen, _ := adminQuota.QuoRem(decimal.NewFromInt(rate*50), 0)
 	fen, err := common.WalletQuotaFromDecimalStrict(paidFen.Add(adminFen))

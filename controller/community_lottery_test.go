@@ -162,7 +162,7 @@ func TestCommunityLotteryConsumption(t *testing.T) {
 }
 
 func TestCommunityLotterySupport(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.TopUp{}, &model.UnifiedWalletPaymentReceipt{}, &model.Log{})
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.TopUp{}, &model.UnifiedWalletPaymentReceipt{}, &model.Log{}, &model.AuditLog{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	model.DB, model.LOG_DB = db, db
@@ -321,6 +321,34 @@ func TestCommunityLotterySupport(t *testing.T) {
 			assert.NotContains(t, result, "has_consumption")
 		})
 	}
+	t.Run("administrator support survives log cleanup without double counting", func(t *testing.T) {
+		require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.TopUp{}).Error)
+		log := adminLog("retained", "user.quota_add", "add", 2270500, 2770500)
+		require.NoError(t, db.Create(&log).Error)
+		var metadata model.AuditOther
+		require.NoError(t, common.UnmarshalJsonStr(log.Other, &metadata))
+		metadata.AuditInfo = &model.AuditRequestInfo{Status: 200, Success: true}
+		audit := model.AuditLog{EventId: "retained", RequestId: log.RequestId, UserId: 99, ActorRole: common.RoleRootUser,
+			Category: model.AuditCategoryOperation, Action: "user.quota_add", Status: 200, Success: true, Other: metadata}
+		require.NoError(t, db.Create(&audit).Error)
+		failed := audit
+		failed.Id, failed.EventId, failed.RequestId, failed.Success = 0, "failed", "failed", false
+		require.NoError(t, db.Create(&failed).Error)
+		for _, cleaned := range []bool{false, true} {
+			if cleaned {
+				require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+			}
+			response := call(query, secret)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			var result map[string]any
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.Equal(t, float64(100), result["support_cny_fen"], "cleaned=%v", cleaned)
+			assert.Equal(t, true, result["has_support"])
+		}
+		otherQuery := strings.Replace(query, "user_id="+strconv.Itoa(user.Id), "user_id="+strconv.Itoa(other.Id), 1)
+		assert.Contains(t, call(otherQuery, secret).Body.String(), `"has_support":false`)
+		require.NoError(t, db.Where("user_id = ?", 99).Delete(&model.AuditLog{}).Error)
+	})
 	t.Run("other users and unavailable log storage", func(t *testing.T) {
 		require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.TopUp{}).Error)
 		require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
