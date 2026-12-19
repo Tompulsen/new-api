@@ -57,6 +57,14 @@ func unifiedWalletToken(t *testing.T, userID, quota int) Token {
 	return token
 }
 
+func TestUnifiedWalletReadCanceled(t *testing.T) {
+	unifiedWalletDatabase(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := GetUnifiedWalletWithContext(ctx, 1)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestUnifiedWalletSourceIsolationAndOriginalRefund(t *testing.T) {
 	unifiedWalletDatabase(t)
 	user := createReserveTestUser(t, 100)

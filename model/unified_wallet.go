@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -649,11 +650,19 @@ func CreditVerifiedPaymentTx(tx *gorm.DB, userID int, quota int, topup *TopUp, u
 }
 
 func GetUnifiedWallet(userID int) (*UnifiedWalletView, error) {
+	return GetUnifiedWalletWithContext(context.Background(), userID)
+}
+
+// GetUnifiedWalletWithContext keeps display reads cancellable when the caller
+// disconnects. Settlement and reservation paths continue to use their own
+// transaction contexts and do not share this read path.
+func GetUnifiedWalletWithContext(ctx context.Context, userID int) (*UnifiedWalletView, error) {
 	view := &UnifiedWalletView{Enabled: UnifiedWalletEnabled(), Currency: "CNY", PointsPerCNY: 5000, CharityPoints: "0", PermanentPoints: "0", CharityDetailsAvailable: UnifiedWalletEnabled()}
 	if !view.Enabled {
 		return view, nil
 	}
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	db := DB.WithContext(ctx)
+	err := db.Transaction(func(tx *gorm.DB) error {
 		user, account, err := lockUnifiedWallet(tx, userID)
 		if err != nil {
 			return err
@@ -696,7 +705,7 @@ func GetUnifiedWallet(userID int) (*UnifiedWalletView, error) {
 	})
 	if err == nil {
 		// No local wallet lock is held while reading the source balance.
-		shared, sourceErr := qxchatWalletBalance(DB, userID)
+		shared, sourceErr := qxchatWalletBalance(db, userID)
 		if sourceErr != nil {
 			return nil, sourceErr
 		}

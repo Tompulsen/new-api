@@ -36,7 +36,7 @@ func walletAPIError(c *gin.Context, err error) {
 }
 
 func getUnifiedWallet(c *gin.Context) {
-	view, err := model.GetUnifiedWallet(c.GetInt("id"))
+	view, err := model.GetUnifiedWalletWithContext(c.Request.Context(), c.GetInt("id"))
 	if err != nil {
 		walletAPIError(c, err)
 		return
