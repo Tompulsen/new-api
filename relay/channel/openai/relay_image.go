@@ -133,7 +133,10 @@ func midjourneyImageResult(c *gin.Context, info *relaycommon.RelayInfo, body []b
 	}
 	result.Mode = mj.Mode
 	returned, decision := len(result.Buttons), "missing_task"
-	if result.TaskID == "" {
+	if mj.V9 {
+		// V9 delivers images only, even if the response includes grid controls.
+		result.TaskID, result.Buttons, decision = "", nil, "v9_images_only"
+	} else if result.TaskID == "" {
 		result.Buttons = nil
 	} else {
 		task := service.MidjourneyImageTask{

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,7 +30,7 @@ const midjourneyReferenceLimit = 8 << 20
 // never forward the DTO's unvalidated Extra map, even in passthrough mode.
 type MidjourneyImageRequest struct {
 	Mode, Button string
-	V7           bool
+	V7, V9       bool
 	JSON         map[string]any // nil for multipart edits
 }
 
@@ -292,13 +293,13 @@ func validMidjourneyVersion(name, value string) bool {
 	if name == "niji_version" {
 		return value == "8" || value == "7" || value == "6"
 	}
-	return value == "8.2" || value == "8.1" || value == "7" || value == "6.1"
+	return value == "9" || value == "8.2" || value == "8.1" || value == "7" || value == "6.1"
 }
 
 func (mj *MidjourneyImageRequest) validatePrompt(prompt string, fields map[string]any) error {
 	aliases := map[string]string{"ar": "size", "aspect": "size", "s": "stylize", "c": "chaos", "w": "weird", "v": "version", "niji": "niji_version"}
-	version := fields["version"] != nil || fields["niji_version"] != nil
-	mj.V7 = fields["version"] == "7"
+	version, niji := fields["version"], fields["niji_version"]
+	var unsupportedV9 bool
 	tokens := strings.Fields(prompt)
 	for i, token := range tokens {
 		if !strings.HasPrefix(token, "--") {
@@ -318,17 +319,80 @@ func (mj *MidjourneyImageRequest) validatePrompt(prompt string, fields map[strin
 			if value == "2" || value == "4" {
 				return errors.New("unsupported Midjourney quality")
 			}
+			unsupportedV9 = true
+		case "thinking", "draft", "p", "personalize", "personalise", "personalization", "personalisation", "profile", "profiles":
+			unsupportedV9 = true
 		case "version", "niji_version":
-			if version || !validMidjourneyVersion(name, value) {
+			if version != nil || niji != nil || !validMidjourneyVersion(name, value) {
 				return errors.New("invalid or duplicate Midjourney prompt version")
 			}
-			mj.V7 = name == "version" && value == "7"
-			version = true
+			if name == "version" {
+				version = value
+			} else {
+				niji = value
+			}
 		case "size", "stylize", "chaos", "weird", "seed", "stop", "raw", "tile", "no":
 			if fields[name] != nil {
 				return errors.New("duplicate Midjourney prompt parameter")
 			}
 		}
+	}
+	mj.V7, mj.V9 = version == "7", version == "9"
+	if mj.V9 {
+		if mj.Mode == "turbo" || unsupportedV9 {
+			return errors.New("unsupported Midjourney V9 mode or prompt flag")
+		}
+		return validateMidjourneyV9Length(prompt, fields)
+	}
+	return nil
+}
+
+// Count the final prompt in UTF-16 units. Inline flags are already in prompt;
+// only structured fields that become prompt flags add to the limit.
+func validateMidjourneyV9Length(prompt string, fields map[string]any) error {
+	units := 0
+	countText := func(text string) {
+		for _, r := range text {
+			units += utf16.RuneLen(r)
+		}
+	}
+	countText(prompt)
+	for name, value := range fields {
+		switch name {
+		case "version":
+			units += len(" --v 9")
+		case "size":
+			if value != "auto" {
+				units += len(" --ar ") + len(value.(string))
+			}
+		case "stylize", "chaos", "weird", "stop", "seed":
+			if name == "stylize" {
+				name = "s"
+			}
+			units += len(" -- ") + len(name) + len(strconv.FormatUint(uint64(value.(float64)), 10))
+		case "raw", "tile":
+			if value == true {
+				units += len(" --") + len(name)
+			}
+		case "no":
+			values, array := value.([]any)
+			if !array {
+				values = []any{value}
+			}
+			units += len(" --no ") + (len(values)-1)*len(", ")
+			for _, item := range values {
+				text := item.(string)
+				for token := range strings.FieldsSeq(text) {
+					if strings.HasPrefix(token, "--") {
+						return errors.New("invalid Midjourney V9 exclusion")
+					}
+				}
+				countText(text)
+			}
+		}
+	}
+	if units > 6000 {
+		return errors.New("Midjourney V9 prompt with parameters exceeds 6000 UTF-16 units")
 	}
 	return nil
 }

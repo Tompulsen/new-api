@@ -196,6 +196,7 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 	type result struct {
 		ID      string   `json:"task_id"`
 		Buttons []string `json:"buttons"`
+		Data    []any    `json:"data"`
 	}
 	relayAs := func(input, response string, walletUser int) result {
 		t.Helper()
@@ -211,6 +212,17 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 		return out
 	}
 	relayResult := func(input, response string) result { return relayAs(input, response, 0) }
+	t.Run("V9 delivers images without follow-up credentials", func(t *testing.T) {
+		for _, out := range []result{
+			relayAs(`{"model":"Midjourney","prompt":"cat","version":"9"}`, grid, 43),
+			relayResult(`{"model":"Midjourney","prompt":"cat --v 9"}`, `{"task_id":"private-grid","buttons":["upsample1","reroll"],"data":[{"url":"https://images.example/grid"}]}`),
+			relayAs(`{"model":"Midjourney","prompt":"cat --version=9"}`, `{"data":[{"url":"https://images.example/grid"}]}`, 43),
+		} {
+			assert.Len(t, out.Data, 1)
+			assert.Empty(t, out.ID)
+			assert.Empty(t, out.Buttons)
+		}
+	})
 	const input = `{"model":"Midjourney","prompt":"cat","mode":"relax","version":"7","n":1}`
 	parent := relayResult(input, grid)
 	require.Equal(t, []string{"upsample1", "upsample2", "upsample3", "upsample4", "reroll", "variation1", "variation2", "variation3", "variation4"}, parent.Buttons)
@@ -426,10 +438,42 @@ func TestMidjourneyIndexedGrid(t *testing.T) {
 	require.Equal(t, map[string]any{"model": "Midjourney", "task_id": "private-single", "button": "upscale_subtle"}, helper.MidjourneyImage(c).JSON)
 }
 
+func TestMidjourneyV9Prompt(t *testing.T) {
+	for _, flag := range []string{"--hd", "--thinking", "--draft", "--q 1", "--quality=0.5", "--p", "--personalize", "--personalise", "--PROFILE=x"} {
+		c, _ := midjourneyContext(t, `{"model":"Midjourney","prompt":"cup `+flag+` --v 9"}`, "application/json")
+		_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+		assert.Error(t, err, flag)
+	}
+	for _, tc := range []struct{ fields, suffix, inline string }{
+		{`"size":"auto","raw":false`, "", " --v 9"},
+		{`"version":"9","size":"3:2","stylize":0,"seed":4294967295,"raw":true,"tile":true,"no":["text","logo"]`,
+			" --v 9 --ar 3:2 --s 0 --seed 4294967295 --raw --tile --no text, logo", ""},
+		{`"version":"9","no":"🐱","chaos":10,"weird":25,"stop":80`, " --v 9 --no xx --chaos 10 --weird 25 --stop 80", ""},
+	} {
+		// A supplementary character consumes two UTF-16 units.
+		prompt := "🐱" + strings.Repeat("a", 6000-2-len(tc.suffix)-len(tc.inline)) + tc.inline
+		for _, extra := range []string{"", "x"} {
+			c, _ := midjourneyContext(t, `{"model":"Midjourney","prompt":"`+extra+prompt+`",`+tc.fields+`}`, "application/json")
+			_, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+			if extra == "" {
+				require.NoError(t, err, tc.fields)
+			} else {
+				require.ErrorContains(t, err, "6000", tc.fields)
+			}
+		}
+	}
+	c, _ := midjourneyContext(t, `{"model":"Midjourney","prompt":"`+strings.Repeat("a", 6001)+` --draft --q 1 --p","version":"8.2","mode":"turbo"}`, "application/json")
+	midjourneyInfo(t, c)
+}
+
 func TestMidjourneyInvalidGeneration(t *testing.T) {
 	for _, fields := range []string{
 		`"prompt":""`, `"prompt":"cup --raw --fast"`, `"prompt":"cup --v"`, `"prompt":"cup --v 7 --niji 6"`,
-		`"prompt":"cup --v 7","version":"8.2"`, `"prompt":"cup","version":"9"`, `"prompt":"cup","mode":"free"`,
+		`"prompt":"cup --v 7","version":"8.2"`, `"prompt":"cup","version":"10"`, `"prompt":"cup","mode":"free"`,
+		`"prompt":"cup","version":"9","mode":"turbo"`, `"prompt":"cup --v 9","mode":"turbo"`, `"prompt":"cup --version=9","mode":"turbo"`,
+		`"prompt":"cup","niji_version":"9"`, `"prompt":"cup --niji 9"`, `"prompt":"cup","version":"9","niji_version":"8"`,
+		`"prompt":"cup --v 9","version":"9"`, `"prompt":"cup --v 9 --version=9"`, `"prompt":"cup --niji 8 --v 9"`,
+		`"prompt":"cup","version":"9","quality":"1"`, `"prompt":"cup","version":"9","draft":true`, `"prompt":"cup --v 9","no":"text --p"`,
 		`"prompt":"cup","n":0`, `"prompt":"cup","n":2`, `"prompt":"cup","parameters":{"n":2}`, `"prompt":"cup","stream":false`,
 		`"prompt":"cup","size":"0:1"`, `"prompt":"cup","mask":"x"`, `"prompt":"cup","image":"https://example.com/input.png"`,
 		`"prompt":"cup","stop":9`, `"prompt":"cup","chaos":101`, `"prompt":"cup","seed":4294967296`, `"prompt":"cup","raw":"false"`,
@@ -465,7 +509,7 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 	require.NoError(t, err)
 	var edit bytes.Buffer
 	form := multipart.NewWriter(&edit)
-	for key, value := range map[string]string{"model": "Midjourney", "prompt": "cup", "mode": "fast", "raw": "false", "seed": "0", "n": "1"} {
+	for key, value := range map[string]string{"model": "Midjourney", "prompt": "cup", "version": "9", "mode": "fast", "raw": "false", "seed": "0", "n": "1"} {
 		require.NoError(t, form.WriteField(key, value))
 	}
 	for i := 0; i < 2; i++ {
@@ -476,8 +520,14 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 	}
 	require.NoError(t, form.Close())
 	generation := `{"model":"Midjourney","prompt":"cup","version":"8.2","size":"3:2","stylize":0,"raw":false,"seed":4294967295,"no":["logo","text"]}`
+	v9 := `{"model":"Midjourney","prompt":"cup","version":"9"}`
+	v9Fast := `{"model":"Midjourney","prompt":"cup --v 9","mode":"fast"}`
+	v9Relax := `{"model":"Midjourney","prompt":"cup --version=9","mode":"relax"}`
 	for _, tc := range []struct{ name, body, contentType, expected, tier string }{
 		{"generation", generation, "application/json", generation, "relax"},
+		{"V9 default mode", v9, "application/json", v9, "relax"},
+		{"V9 fast", v9Fast, "application/json", v9Fast, "fast"},
+		{"V9 relax", v9Relax, "application/json", v9Relax, "relax"},
 		{"edit", edit.String(), form.FormDataContentType(), "", "fast"},
 		{"button", fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"reroll"}`, token), "application/json", `{"model":"Midjourney","button":"reroll","task_id":"private"}`, "turbo"},
 		{"indexed U1", fmt.Sprintf(`{"model":"Midjourney","task_id":%q,"button":"upsample1"}`, gridToken), "application/json", `{"model":"Midjourney","button":"amx1_0","task_id":"private"}`, "pick"},
@@ -492,6 +542,7 @@ func TestMidjourneySingleSubmissionAndTimeout(t *testing.T) {
 				if tc.name == "edit" {
 					assert.NoError(t, r.ParseMultipartForm(1<<20))
 					assert.Len(t, r.MultipartForm.File["image"], 2)
+					assert.Equal(t, "9", r.FormValue("version"))
 					assert.Equal(t, "false", r.FormValue("raw"))
 					assert.Equal(t, "0", r.FormValue("seed"))
 				} else {
