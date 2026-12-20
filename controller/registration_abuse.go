@@ -1,16 +1,20 @@
 package controller
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -86,6 +90,56 @@ func abuseQuery(c *gin.Context, allowed []string) (url.Values, bool) {
 		}
 	}
 	return query, true
+}
+
+// CommunityCheckinTurnstile only verifies the challenge. The community owns
+// the daily claim and must check its own eligibility before awarding points.
+func CommunityCheckinTurnstile(c *gin.Context) {
+	origin, ok := authorizeCommunityAbuseRequest(c)
+	if !ok {
+		return
+	}
+	query, ok := abuseQuery(c, []string{"client_id"})
+	if !ok {
+		return
+	}
+	if query.Get("client_id") != origin {
+		communitySSOError(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	common.OptionMapRWMutex.RLock()
+	siteKey, secret := strings.TrimSpace(common.TurnstileSiteKey), strings.TrimSpace(common.TurnstileSecretKey)
+	ready := common.TurnstileCheckEnabled && siteKey != "" && secret != "" && (!common.RedisEnabled || common.RDB != nil)
+	common.OptionMapRWMutex.RUnlock()
+	if c.Request.Method == http.MethodGet {
+		if !ready {
+			siteKey = ""
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"client_id": origin, "ready": ready, "site_key": siteKey}})
+		return
+	}
+	trusted, err := url.Parse(origin)
+	if !ready || err != nil || trusted.Hostname() == "" {
+		communitySSOError(c, http.StatusServiceUnavailable, "turnstile_unavailable")
+		return
+	}
+	var request struct {
+		Token    string `json:"token"`
+		RemoteIP string `json:"remote_ip"`
+	}
+	if c.ContentType() != "application/json" || common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &request) != nil ||
+		(request.RemoteIP != "" && net.ParseIP(request.RemoteIP) == nil) {
+		communitySSOError(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+	verified, err := middleware.VerifyTurnstile(ctx, secret, request.Token, request.RemoteIP, "community_checkin", trusted.Hostname())
+	if err != nil {
+		communitySSOError(c, http.StatusServiceUnavailable, "turnstile_unavailable")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"client_id": origin, "verified": verified}})
 }
 
 func CommunityAbuseEligibility(c *gin.Context) {

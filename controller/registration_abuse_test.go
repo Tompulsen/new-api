@@ -22,8 +22,10 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -401,6 +403,93 @@ func TestRegistrationAbuseSignedBridge(t *testing.T) {
 	assert.True(t, valid)
 	_, valid = common.ParseRegistrationDeviceToken(cookie)
 	assert.False(t, valid)
+}
+
+func TestCommunityCheckinTurnstile(t *testing.T) {
+	const origin = "https://members.example"
+	const payload = `{"token":"widget-proof","remote_ip":"192.0.2.7"}`
+	const route = "/checkin-turnstile?client_id=" + origin
+	t.Setenv("COMMUNITY_SSO_ORIGIN", origin)
+	t.Setenv("COMMUNITY_LOTTERY_SECRET", communityLotteryCharitySecret)
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+	enabled, site, secret := common.TurnstileCheckEnabled, common.TurnstileSiteKey, common.TurnstileSecretKey
+	redisEnabled, previousClient, transport := common.RedisEnabled, common.RDB, http.DefaultTransport
+	common.RedisEnabled, common.RDB = true, client
+	common.TurnstileCheckEnabled, common.TurnstileSiteKey, common.TurnstileSecretKey = true, "public-site", "gateway-only"
+	t.Cleanup(func() {
+		common.TurnstileCheckEnabled, common.TurnstileSiteKey, common.TurnstileSecretKey = enabled, site, secret
+		common.RedisEnabled, common.RDB, http.DefaultTransport = redisEnabled, previousClient, transport
+		require.NoError(t, client.Close())
+	})
+	router := gin.New()
+	router.GET("/checkin-turnstile", CommunityCheckinTurnstile)
+	router.POST("/checkin-turnstile", CommunityCheckinTurnstile)
+	call := func(method, path, body, credential string, status int) string {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+credential)
+		request.Header.Set("Content-Type", "application/json")
+		request.Host = "fake.example"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, request)
+		require.Equal(t, status, w.Code, w.Body.String())
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.NotContains(t, w.Body.String(), "gateway-only")
+		assert.NotContains(t, w.Body.String(), "widget-proof")
+		return w.Body.String()
+	}
+	var providerReply string
+	http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+		require.NotEmpty(t, providerReply, "local rejection must not consume a challenge")
+		require.Equal(t, "https://challenges.cloudflare.com/turnstile/v0/siteverify", req.URL.String())
+		require.NoError(t, req.ParseForm())
+		assert.Equal(t, url.Values{"secret": {"gateway-only"}, "response": {"widget-proof"}, "remoteip": {"192.0.2.7"}}, req.PostForm)
+		_, deadline := req.Context().Deadline()
+		assert.True(t, deadline)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(providerReply))}, nil
+	})
+	for _, method := range []string{"GET", "POST"} {
+		call(method, route, payload, "invalid", 401)
+		call(method, "/checkin-turnstile?client_id=https://fake.example", payload, communityLotteryCharitySecret, 400)
+		call(method, route+"&client_id="+origin, payload, communityLotteryCharitySecret, 400)
+	}
+	assert.JSONEq(t, `{"success":true,"data":{"ready":true,"site_key":"public-site","client_id":"https://members.example"}}`,
+		call("GET", route, "", communityLotteryCharitySecret, 200))
+	for _, config := range []struct {
+		enabled      bool
+		site, secret string
+	}{{false, "public-site", "gateway-only"}, {true, "", "gateway-only"}, {true, "public-site", " "}} {
+		common.TurnstileCheckEnabled, common.TurnstileSiteKey, common.TurnstileSecretKey = config.enabled, config.site, config.secret
+		assert.JSONEq(t, `{"success":true,"data":{"ready":false,"site_key":"","client_id":"https://members.example"}}`,
+			call("GET", route, "", communityLotteryCharitySecret, 200))
+		call("POST", route, payload, communityLotteryCharitySecret, 503)
+	}
+	common.TurnstileCheckEnabled, common.TurnstileSiteKey, common.TurnstileSecretKey = true, "public-site", "gateway-only"
+	call("POST", route, `{"token":"widget-proof","remote_ip":"no"}`, communityLotteryCharitySecret, 400)
+	call("POST", route, payload+"{}", communityLotteryCharitySecret, 400)
+	call("POST", route, `{"token":"`+strings.Repeat("x", 4096)+`"}`, communityLotteryCharitySecret, 400)
+	const rejected = `{"success":true,"data":{"client_id":"https://members.example","verified":false}}`
+	assert.JSONEq(t, rejected, call("POST", route, `{}`, communityLotteryCharitySecret, 200))
+	for _, reply := range []string{
+		`{"success":true,"hostname":"members.example","action":"registration"}`,
+		`{"success":true,"hostname":"fake.example","action":"community_checkin"}`,
+		`{"success":true,"hostname":"www.members.example","action":"community_checkin"}`,
+		`{"success":false,"error-codes":["timeout-or-duplicate"]}`,
+		`{"success":false,"error-codes":["invalid-input-response"]}`,
+	} {
+		providerReply = reply
+		assert.JSONEq(t, rejected, call("POST", route, payload, communityLotteryCharitySecret, 200))
+	}
+	providerReply = `{"success":false,"error-codes":["invalid-input-secret"]}`
+	call("POST", route, payload, communityLotteryCharitySecret, 503)
+	assert.Empty(t, server.Keys())
+	providerReply = `{"success":true,"hostname":"members.example","action":"community_checkin","error-codes":[]}`
+	assert.JSONEq(t, `{"success":true,"data":{"client_id":"https://members.example","verified":true}}`,
+		call("POST", route, payload, communityLotteryCharitySecret, 200))
+	assert.JSONEq(t, rejected, call("POST", route, payload, communityLotteryCharitySecret, 200))
+	server.Close()
+	call("POST", route, payload, communityLotteryCharitySecret, 503)
 }
 
 func TestRegistrationAbuseHTTPContracts(t *testing.T) {
