@@ -535,6 +535,10 @@ func TestRegistrationAbuseHTTPContracts(t *testing.T) {
 	response = call("GET", "/eligibility?"+eligibility.Encode(), nil)
 	require.Equal(t, 200, response.Code)
 	assert.Contains(t, response.Body.String(), `"allowed":false`)
+	eligibility.Set("checkin_signals", "1")
+	response = call("GET", "/eligibility?"+eligibility.Encode(), nil)
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.NotContains(t, response.Body.String(), "checkin_signals")
 	body := map[string]any{"client_id": communityTestOrigin, "user_id": member.Id, "reference": "community_lottery_httpcase_0", "amount_cents": 0, "reward_kind": "charity", "validity_hours": 24, "points": 100, "welfare_scope": "checkin", "welfare_period": "2026-12-08"}
 	response = communityLotteryRewardCall(t, "/api/community-sso/lottery/charity", body)
 	assert.Equal(t, 409, response.Code)
@@ -564,4 +568,100 @@ func TestRegistrationAbuseHTTPContracts(t *testing.T) {
 	var recorded model.RegistrationAccountSource
 	require.NoError(t, db.First(&recorded, "user_id = ?", saved.Id).Error)
 	assert.Equal(t, source.DeviceID, recorded.DeviceID)
+}
+
+func TestRegistrationAbuseCheckinSignals(t *testing.T) {
+	db := setupRegistrationAbuseTest(t)
+	bindings := []any{&model.UserOAuthBinding{}, &model.TwoFA{}, &model.PasskeyCredential{}}
+	// UserOAuthBinding has a fixed table name, so require an isolated database.
+	require.False(t, db.Migrator().HasTable(&model.UserOAuthBinding{}))
+	require.NoError(t, db.AutoMigrate(bindings...))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(bindings...)) })
+	old := common.EmailDomainWhitelist
+	common.EmailDomainWhitelist = []string{" Gmail.COM ", "example.org"}
+	t.Cleanup(func() { common.EmailDomainWhitelist = old })
+	var user model.User
+	require.NoError(t, db.First(&user, "username = ?", "historical").Error)
+	router := gin.New()
+	router.GET("/eligibility", CommunityAbuseEligibility)
+	base := "/eligibility?" + url.Values{"client_id": {communityTestOrigin}, "user_id": {strconv.Itoa(user.Id)}, "period": {"2026-12-08"}}.Encode()
+	const optIn = "&scope=checkin&checkin_signals=1"
+	call := func(query, credential string, status int) map[string]any {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, base+query, nil)
+		request.Header.Set("Authorization", "Bearer "+credential)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, request)
+		require.Equal(t, status, w.Code, w.Body.String())
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.NotContains(t, w.Body.String(), communityLotteryCharitySecret)
+		assert.NotContains(t, w.Body.String(), "@")
+		var data map[string]any
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &data))
+		if status != http.StatusOK || query != optIn {
+			assert.NotContains(t, data, "checkin_signals")
+			return nil
+		}
+		require.Equal(t, true, data["allowed"])
+		signals, ok := data["checkin_signals"].(map[string]any)
+		require.True(t, ok)
+		require.Len(t, signals, 3)
+		return signals
+	}
+	call(optIn, "wrong", http.StatusUnauthorized)
+	call("&scope=checkin", communityLotteryCharitySecret, http.StatusOK)
+	for _, query := range []string{"&scope=lottery&checkin_signals=1", "&scope=checkin&checkin_signals=0", optIn + "&checkin_signals=1"} {
+		call(query, communityLotteryCharitySecret, http.StatusBadRequest)
+	}
+	withEmail := func(email string, outside bool) string {
+		t.Helper()
+		require.NoError(t, db.Model(&user).Update("email", email).Error)
+		signals := call(optIn, communityLotteryCharitySecret, http.StatusOK)
+		assert.Equal(t, outside, signals["outside_whitelist"])
+		assert.Equal(t, false, signals["unbound"])
+		key, ok := signals["mailbox_key"].(string)
+		require.True(t, ok)
+		require.Regexp(t, "^[a-f0-9]{64}$", key)
+		return key
+	}
+	gmail := withEmail(" Test.User+foo@Gmail.com ", false)
+	assert.Equal(t, gmail, withEmail("testuser@googlemail.com", true))
+	normal := withEmail("testuser@example.org", false)
+	assert.Equal(t, normal, withEmail(" TESTUSER@EXAMPLE.ORG ", false))
+	assert.NotEqual(t, normal, withEmail("test.user@example.org", false))
+	assert.NotEqual(t, normal, withEmail("testuser+foo@example.org", false))
+	assert.NotEqual(t, normal, withEmail("testuser@sub.example.org", true))
+
+	withoutEmail := func(unbound bool) {
+		t.Helper()
+		assert.Equal(t, map[string]any{"mailbox_key": "", "outside_whitelist": false, "unbound": unbound},
+			call(optIn, communityLotteryCharitySecret, http.StatusOK))
+	}
+	require.NoError(t, db.Model(&user).Updates(map[string]any{"email": "", "password": "password-only"}).Error)
+	withoutEmail(true)
+	for _, column := range []string{"github_id", "discord_id", "oidc_id", "wechat_id", "telegram_id", "linux_do_id"} {
+		require.NoError(t, db.Model(&user).Update(column, "linked").Error)
+		withoutEmail(false)
+		require.NoError(t, db.Model(&user).Update(column, "").Error)
+	}
+	// Native QX provisioning can activate a mapping without linking any
+	// login identifier. Only the current gateway email is used for risk.
+	mapping := model.QXChatIdentity{UserID: user.Id, SourceID: uuid.NewString(), State: model.QXChatIdentityActive}
+	require.NoError(t, db.Create(&mapping).Error)
+	withoutEmail(true)
+	require.NoError(t, db.Model(&mapping).Update("source_email", "linked@outside.example").Error)
+	withoutEmail(false)
+	require.NoError(t, db.Model(&mapping).Update("state", model.QXChatIdentityPending).Error)
+	withoutEmail(true)
+	require.NoError(t, db.Delete(&mapping).Error)
+	for _, binding := range []any{
+		&model.UserOAuthBinding{UserId: user.Id, ProviderId: 1, ProviderUserId: "linked"},
+		&model.TwoFA{UserId: user.Id, IsEnabled: true},
+		&model.PasskeyCredential{UserID: user.Id, CredentialID: "credential", PublicKey: "key"},
+	} {
+		require.NoError(t, db.Create(binding).Error)
+		withoutEmail(false)
+		require.NoError(t, db.Delete(binding).Error)
+		withoutEmail(true)
+	}
 }

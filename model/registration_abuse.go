@@ -295,6 +295,30 @@ func CheckWelfareEligibility(userID int, scope, period string) (WelfareEligibili
 	return welfareEligibilityTx(DB, userID, scope, period, false)
 }
 
+// CheckinAccountBinding reads the current email and presence of other bindings
+// in one snapshot. Do not load provider identifiers or credential material.
+func CheckinAccountBinding(userID int) (email string, unbound bool, err error) {
+	var state struct {
+		Email string
+		Bound bool
+	}
+	err = DB.Model(&User{}).Select(`email, CASE WHEN
+		TRIM(github_id) <> '' OR TRIM(discord_id) <> '' OR TRIM(oidc_id) <> '' OR
+		TRIM(wechat_id) <> '' OR TRIM(telegram_id) <> '' OR TRIM(linux_do_id) <> '' OR
+		EXISTS (?) OR EXISTS (?) OR EXISTS (?) OR EXISTS (?) THEN 1 ELSE 0 END AS bound`,
+		DB.Model(&UserOAuthBinding{}).Select("1").Where("user_id = ? AND TRIM(provider_user_id) <> ''", userID),
+		// Exclude provisioned identity-only mappings, as in GetUserLoginIdentifiers.
+		DB.Model(&QXChatIdentity{}).Select("1").Where("user_id = ? AND state = ? AND TRIM(source_email) <> ''", userID, QXChatIdentityActive),
+		DB.Model(&TwoFA{}).Select("1").Where("user_id = ? AND is_enabled = ?", userID, true),
+		DB.Model(&PasskeyCredential{}).Select("1").Where("user_id = ?", userID),
+	).Where("id = ? AND status = ?", userID, common.UserStatusEnabled).Take(&state).Error
+	if err != nil {
+		return "", false, err
+	}
+	email = NormalizeEmail(state.Email)
+	return email, email == "" && !state.Bound, nil
+}
+
 type AbuseAccountView struct {
 	ID           int    `json:"id"`
 	Username     string `json:"username"`

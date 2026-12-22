@@ -2,13 +2,16 @@ package controller
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -142,17 +145,40 @@ func CommunityCheckinTurnstile(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"client_id": origin, "verified": verified}})
 }
 
+// Use the original domain for policy, even if two aliases deliver to the
+// same inbox. Dots and plus tags are not equivalent on arbitrary domains.
+func checkinMailbox(email string) (key string, outsideWhitelist bool) {
+	if email == "" {
+		return "", false
+	}
+	local, domain, _ := strings.Cut(email, "@")
+	common.OptionMapRWMutex.RLock()
+	allowed := domain != "" && slices.ContainsFunc(common.EmailDomainWhitelist, func(item string) bool {
+		return strings.EqualFold(strings.TrimSpace(item), domain)
+	})
+	common.OptionMapRWMutex.RUnlock()
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		local, _, _ = strings.Cut(local, "+")
+		email = strings.ReplaceAll(local, ".", "") + "@gmail.com"
+	}
+	mac := hmac.New(sha256.New, []byte(os.Getenv("COMMUNITY_LOTTERY_SECRET")))
+	mac.Write([]byte("community-checkin-mailbox:v1\x00" + email))
+	return hex.EncodeToString(mac.Sum(nil)), !allowed
+}
+
 func CommunityAbuseEligibility(c *gin.Context) {
 	origin, ok := authorizeCommunityAbuseRequest(c)
 	if !ok {
 		return
 	}
-	query, ok := abuseQuery(c, []string{"client_id", "user_id", "scope", "period"})
+	query, ok := abuseQuery(c, []string{"client_id", "user_id", "scope", "period", "checkin_signals"})
 	if !ok {
 		return
 	}
 	userID, valid := abusePositiveID(query.Get("user_id"))
-	if !valid || query.Get("client_id") != origin || !model.ValidateWelfareScope(query.Get("scope"), query.Get("period")) {
+	withSignals := query.Has("checkin_signals")
+	if !valid || query.Get("client_id") != origin || !model.ValidateWelfareScope(query.Get("scope"), query.Get("period")) ||
+		(withSignals && (query.Get("scope") != "checkin" || query.Get("checkin_signals") != "1")) {
 		communitySSOError(c, 400, "invalid_request")
 		return
 	}
@@ -161,7 +187,17 @@ func CommunityAbuseEligibility(c *gin.Context) {
 		writeCommunityAbuseFailure(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"client_id": origin, "user_id": userID, "scope": query.Get("scope"), "period": query.Get("period"), "allowed": decision.Allowed, "code": decision.Code, "reason": decision.Reason, "automatic": decision.Automatic})
+	response := gin.H{"client_id": origin, "user_id": userID, "scope": query.Get("scope"), "period": query.Get("period"), "allowed": decision.Allowed, "code": decision.Code, "reason": decision.Reason, "automatic": decision.Automatic}
+	if withSignals && decision.Allowed {
+		email, unbound, err := model.CheckinAccountBinding(userID)
+		if err != nil {
+			writeCommunityAbuseFailure(c, err)
+			return
+		}
+		key, outside := checkinMailbox(email)
+		response["checkin_signals"] = gin.H{"mailbox_key": key, "outside_whitelist": outside, "unbound": unbound}
+	}
+	c.JSON(200, response)
 }
 
 func CommunityAbuseSources(c *gin.Context) {
