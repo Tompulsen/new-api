@@ -16,7 +16,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// This credential is dedicated to lottery credits and is never sent to a browser.
+// Server-side lottery access permits reward delivery and eligibility/summary
+// reads. It does not authorize administrative wallet adjustments.
 func CommunityLotteryCredit(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	secret := os.Getenv("COMMUNITY_LOTTERY_SECRET")
@@ -47,14 +48,28 @@ func CommunityLotteryCredit(c *gin.Context) {
 		}
 		query, err := url.ParseQuery(c.Request.URL.RawQuery)
 		support := len(query["basis"]) == 1 && query.Get("basis") == "support"
-		if err != nil || (len(query) != 2 && !(len(query) == 3 && support)) ||
-			(len(query["basis"]) != 0 && !support) || len(query["client_id"]) != 1 || len(query["user_id"]) != 1 || query.Get("client_id") != origin {
+		wallet := len(query["basis"]) == 1 && query.Get("basis") == "wallet"
+		if err != nil || (len(query) != 2 && !(len(query) == 3 && (support || wallet))) ||
+			(len(query["basis"]) != 0 && !support && !wallet) || len(query["client_id"]) != 1 || len(query["user_id"]) != 1 || query.Get("client_id") != origin {
 			communitySSOError(c, http.StatusBadRequest, "invalid_request")
 			return
 		}
 		userID, err := strconv.ParseInt(query.Get("user_id"), 10, 64)
 		if err != nil || userID <= 0 || userID > common.MaxWalletQuota || strconv.FormatInt(userID, 10) != query.Get("user_id") {
 			communitySSOError(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		if wallet {
+			result, err := model.GetCommunityWalletSummary(c.Request.Context(), int(userID))
+			if err != nil {
+				status := http.StatusServiceUnavailable
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					status = http.StatusBadRequest
+				}
+				communitySSOError(c, status, "wallet_summary_failed")
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ready": true, "client_id": origin, "user_id": userID, "basis": "wallet", "quota_per_point": quotaPerPoint, "wallet": result})
 			return
 		}
 		if support {
@@ -156,4 +171,65 @@ func CommunityLotteryCredit(c *gin.Context) {
 		snapshot = fields
 	}
 	c.JSON(http.StatusOK, gin.H{"credited": true, "reference": receipt.TradeNo, "user_id": receipt.UserId, "amount_cents": receipt.Amount, "replayed": replayed, "receipt": snapshot})
+}
+
+func CommunityWelfareAdjust(c *gin.Context) {
+	communityWelfareRequest(c, false)
+}
+
+func CommunityWelfareReconcile(c *gin.Context) {
+	communityWelfareRequest(c, true)
+}
+
+func dedicatedWelfareSecret(secret string) bool {
+	if len(secret) < 32 || secret != strings.TrimSpace(secret) || secret == common.SessionSecret || secret == common.CryptoSecret {
+		return false
+	}
+	for _, key := range []string{"COMMUNITY_LOTTERY_SECRET", "COMMUNITY_WALLET_SECRET", "QXCHAT_MIGRATION_SECRET",
+		"QXCHAT_SESSION_SECRET", "QXCHAT_IDENTITY_SECRET", "SESSION_SECRET", "CRYPTO_SECRET"} {
+		if secret == os.Getenv(key) {
+			return false
+		}
+	}
+	return true
+}
+
+func communityWelfareRequest(c *gin.Context, reconcile bool) {
+	c.Header("Cache-Control", "no-store")
+	secret, origin := os.Getenv("COMMUNITY_WELFARE_ADMIN_SECRET"), communitySSOOrigin()
+	if !dedicatedWelfareSecret(secret) || origin == "" {
+		communitySSOError(c, http.StatusServiceUnavailable, "welfare_adjust_disabled")
+		return
+	}
+	want := sha256.Sum256([]byte("Bearer " + secret))
+	got := sha256.Sum256([]byte(c.GetHeader("Authorization")))
+	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+		communitySSOError(c, http.StatusUnauthorized, "invalid_welfare_credential")
+		return
+	}
+	var input struct {
+		ClientID string `json:"client_id"`
+		model.CommunityWelfareAdjustment
+	}
+	if c.Request.Method != http.MethodPost || c.Request.URL.RawQuery != "" || c.ContentType() != "application/json" ||
+		common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &input) != nil || input.ClientID != origin {
+		communitySSOError(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	process := model.AdjustCommunityWelfare
+	if reconcile {
+		process = model.ReconcileCommunityWelfare
+	}
+	replayed, err := process(c.Request.Context(), input.CommunityWelfareAdjustment)
+	switch {
+	case errors.Is(err, model.ErrWalletConflict), errors.Is(err, model.ErrWalletInsufficient):
+		communitySSOError(c, http.StatusConflict, "welfare_adjust_conflict")
+	case errors.Is(err, model.ErrInvalidTopUpQuota), errors.Is(err, model.ErrWalletQuotaLimitExceeded):
+		communitySSOError(c, http.StatusBadRequest, "invalid_welfare_adjustment")
+	case err != nil:
+		communitySSOError(c, http.StatusServiceUnavailable, "welfare_adjust_unavailable")
+	default:
+		c.JSON(http.StatusOK, gin.H{"client_id": origin, "user_id": input.UserID, "actor_id": input.ActorID, "request_id": input.RequestID,
+			"delta": input.Delta, "validity_days": input.ValidityDays, "version": input.Version, "reason_hash": input.ReasonHash, "replayed": replayed})
+	}
 }

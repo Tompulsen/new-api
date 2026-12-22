@@ -29,6 +29,8 @@ func SetApiRouter(router *gin.Engine) {
 	{
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.GET("/community-sso/lottery", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), controller.CommunityLotteryCredit)
+		apiRouter.POST("/community-sso/welfare/adjust", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityWelfareAdjust)
+		apiRouter.POST("/community-sso/welfare/reconcile", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityWelfareReconcile)
 		apiRouter.POST("/community-sso/referrals", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityReferral)
 		apiRouter.POST("/community-sso/lottery", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityLotteryCredit)
 		apiRouter.POST("/community-sso/lottery/charity", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityLotteryCredit)

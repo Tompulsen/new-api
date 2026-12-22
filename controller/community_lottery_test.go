@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -729,6 +731,389 @@ func communityLotteryRewardCall(t *testing.T, path string, body any) *httptest.R
 	ctx.Request.Header.Set("Authorization", "Bearer "+communityLotteryCharitySecret)
 	CommunityLotteryCredit(ctx)
 	return response
+}
+
+func communityWalletQuery(userID int) string {
+	return url.Values{"client_id": {communityTestOrigin}, "user_id": {strconv.Itoa(userID)}, "basis": {"wallet"}}.Encode()
+}
+
+func communityWalletGet(query, credential string) *httptest.ResponseRecorder {
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/community-sso/lottery?"+query, nil)
+	ctx.Request.Header.Set("Authorization", "Bearer "+credential)
+	CommunityLotteryCredit(ctx)
+	return response
+}
+
+func readCommunityWallet(t *testing.T, id int) map[string]any {
+	t.Helper()
+	response := communityWalletGet(communityWalletQuery(id), communityLotteryCharitySecret)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+	var result map[string]any
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.Equal(t, true, result["ready"])
+	assert.Equal(t, communityTestOrigin, result["client_id"])
+	assert.Equal(t, float64(id), result["user_id"])
+	assert.Equal(t, "wallet", result["basis"])
+	assert.Equal(t, float64(100), result["quota_per_point"])
+	wallet, ok := result["wallet"].(map[string]any)
+	require.True(t, ok)
+	require.Regexp(t, `^[0-9a-f]{64}$`, wallet["version"])
+	return wallet
+}
+
+func TestCommunityLotteryWalletAccess(t *testing.T) {
+	setupCommunityLotteryWalletTest(t)
+	user := model.User{Username: "wallet-empty", AffCode: "wallet-empty", Status: common.UserStatusEnabled, Quota: 1234}
+	require.NoError(t, model.DB.Create(&user).Error)
+	query := communityWalletQuery(user.Id)
+	assert.Equal(t, http.StatusUnauthorized, communityWalletGet(query, "invalid").Code)
+	for _, invalid := range []string{query + "&basis=wallet", query + "&user_id=1", query + "&extra=1", communityWalletQuery(0), communityWalletQuery(user.Id + 1), "basis=wallet&user_id=1&client_id=wrong"} {
+		assert.Equal(t, http.StatusBadRequest, communityWalletGet(invalid, communityLotteryCharitySecret).Code, invalid)
+	}
+	wallet := readCommunityWallet(t, user.Id)
+	assert.Equal(t, map[string]any{
+		"charity_points": "0", "permanent_points": "12.34", "charity_expiring_at": nil, "charity_expiring_points": nil,
+		"charity_spent": "0", "permanent_spent": "0", "gateway_used_points": "0", "reserved_points": "0",
+		"adjustable_points": "0", "version": wallet["version"],
+	}, wallet)
+	for _, table := range []any{&model.UnifiedWalletAccount{}, &model.UnifiedWalletLot{}, &model.UnifiedWalletOperation{}, &model.UnifiedWalletEntry{}} {
+		var count int64
+		require.NoError(t, model.DB.Model(table).Where("user_id = ?", user.Id).Count(&count).Error)
+		assert.Zero(t, count, "wallet read created a row in %T", table)
+	}
+	require.NoError(t, model.DB.Model(&user).Update("status", common.UserStatusDisabled).Error)
+	assert.Equal(t, http.StatusBadRequest, communityWalletGet(query, communityLotteryCharitySecret).Code)
+	require.NoError(t, model.DB.Model(&user).Update("status", common.UserStatusEnabled).Error)
+	require.NoError(t, model.DB.Delete(&user).Error)
+	assert.Equal(t, http.StatusBadRequest, communityWalletGet(query, communityLotteryCharitySecret).Code)
+}
+
+func TestCommunityLotteryWalletBalances(t *testing.T) {
+	user := setupCommunityLotteryWalletTest(t)
+	db := model.DB
+	require.NoError(t, db.Model(user).Updates(map[string]any{"quota": 2300, "used_quota": 12345}).Error)
+	require.NoError(t, db.Model(&model.UnifiedWalletAccount{}).Where("user_id = ?", user.Id).Updates(map[string]any{"legacy_quota": 2000, "paid_quota": 300}).Error)
+	require.NoError(t, db.Create(&[]model.UnifiedWalletLot{
+		{UserID: user.Id, Kind: model.WalletPaid, Reference: model.WalletReference("paid"), Source: "topup", InitialQuota: 300, RemainingQuota: 300, InitialPoints: 3},
+		{UserID: user.Id, Kind: model.WalletCharity, Reference: model.WalletReference("spent"), Source: "community_lottery", InitialQuota: 200, RemainingQuota: 200, InitialPoints: 2, ExpiresAt: time.Now().Unix() + 3600},
+	}).Error)
+	// Partial settlement consumes 200 welfare + 300 paid + 75 legacy. A separate
+	// refund, API usage and another user's charges must not count as community spend.
+	settled, refunded := model.WalletReference("settled"), model.WalletReference("refunded")
+	require.NoError(t, model.BeginWalletOperation(user.Id, settled, model.WalletCommunity, 700, 0))
+	require.NoError(t, model.ChangeWalletOperation(user.Id, settled, 575, "settled", true))
+	require.NoError(t, model.BeginWalletOperation(user.Id, refunded, model.WalletCommunity, 100, 0))
+	require.NoError(t, model.ChangeWalletOperation(user.Id, refunded, 0, "refunded", true))
+	require.NoError(t, model.BeginWalletOperation(user.Id, model.WalletReference("pending"), model.WalletCommunity, 153, 0))
+	require.NoError(t, model.ApplyWalletUsage(user.Id, 0, model.WalletReference("api"), model.WalletAPI, 241))
+	other := model.User{Username: "other-wallet", AffCode: "other-wallet", Status: common.UserStatusEnabled, Quota: 9999}
+	require.NoError(t, db.Create(&other).Error)
+	require.NoError(t, model.ApplyWalletUsage(other.Id, 0, model.WalletReference("other"), model.WalletCommunity, 9000))
+	// Historical shared-wallet settlement without contacting the external source.
+	shared := model.WalletReference("shared")
+	require.NoError(t, db.Create(&model.UnifiedWalletOperation{
+		ID: shared, UserID: user.Id, Mode: model.WalletCommunity, State: "settled", Quota: 25,
+		Allocations: []model.WalletAllocation{{Kind: model.WalletQXChat, Reference: model.WalletReference("remote"), Quota: 25}},
+	}).Error)
+	require.NoError(t, db.Create(&model.UnifiedWalletEntry{UserID: user.Id, OperationID: shared, Kind: model.WalletQXChat, Event: "debit", QuotaDelta: -25}).Error)
+	expiry := time.Now().Unix() + 7200
+	for i, lot := range []model.UnifiedWalletLot{
+		{Source: "community_lottery", InitialQuota: 1000, InitialPoints: 10, RemainingQuota: 752, ExpiresAt: expiry},
+		{Source: "community_lottery", InitialQuota: 200, InitialPoints: 2, RemainingQuota: 200, ExpiresAt: expiry},
+		{Source: "community_admin", InitialQuota: 600, InitialPoints: 6, RemainingQuota: 500, ExpiresAt: expiry + 60},
+		{Source: "qxchat_legacy", InitialQuota: 100, InitialPoints: 1, RemainingQuota: 100},
+		{Source: "community_lottery", InitialQuota: 100, InitialPoints: 2, RemainingQuota: 100, ExpiresAt: expiry + 120},
+		{Source: "community_lottery", InitialQuota: 800, InitialPoints: 8, RemainingQuota: 800, ExpiresAt: expiry - 10800},
+	} {
+		lot.UserID, lot.Kind, lot.Reference = user.Id, model.WalletCharity, model.WalletReference("lot", strconv.Itoa(i))
+		require.NoError(t, db.Create(&lot).Error)
+	}
+	wallet := readCommunityWallet(t, user.Id)
+	assert.Equal(t, map[string]any{
+		"charity_points": "17.52", "permanent_points": "15.31", "charity_expiring_at": float64(expiry), "charity_expiring_points": "9.52",
+		"charity_spent": "2.25", "permanent_spent": "3.75", "gateway_used_points": "123.45", "reserved_points": "1.53",
+		"adjustable_points": "14.52", "version": wallet["version"],
+	}, wallet)
+	assert.Equal(t, wallet, readCommunityWallet(t, user.Id))
+}
+
+const communityAdminWalletSecret = "test-only-community-welfare-adjustment-secret"
+
+func communityWelfareCall(t *testing.T, action string, body map[string]any, credential string) *httptest.ResponseRecorder {
+	t.Helper()
+	data, err := common.Marshal(body)
+	require.NoError(t, err)
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/community-sso/welfare/"+action, strings.NewReader(string(data)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Request.Header.Set("Authorization", "Bearer "+credential)
+	if action == "reconcile" {
+		CommunityWelfareReconcile(ctx)
+	} else {
+		CommunityWelfareAdjust(ctx)
+	}
+	return response
+}
+
+func TestCommunityWelfareAdjust(t *testing.T) {
+	user := setupCommunityLotteryWalletTest(t)
+	t.Setenv("COMMUNITY_WELFARE_ADMIN_SECRET", communityAdminWalletSecret)
+	db := model.DB
+	actor := model.User{Username: "actor", AffCode: "actor", Status: common.UserStatusEnabled}
+	other := model.User{Username: "actor2", AffCode: "actor2", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&actor).Error)
+	require.NoError(t, db.Create(&other).Error)
+	require.NoError(t, db.Model(user).Update("quota", 4567).Error)
+	require.NoError(t, db.Model(&model.UnifiedWalletAccount{}).Where("user_id = ?", user.Id).Update("legacy_quota", 4567).Error)
+	grant := map[string]any{
+		"client_id": communityTestOrigin, "user_id": user.Id, "actor_id": actor.Id,
+		"request_id": "7278d857-ff2e-47db-b51f-7d2b174b8f12", "delta": 10, "validity_days": 7,
+		"version": readCommunityWallet(t, user.Id)["version"], "reason_hash": model.WalletReference("test reason"),
+	}
+	call := func(body map[string]any, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := communityWelfareCall(t, "adjust", body, communityAdminWalletSecret)
+		require.Equal(t, code, response.Code, response.Body.String())
+		return response
+	}
+	apply := func(body map[string]any, replayed bool) {
+		t.Helper()
+		response := call(body, http.StatusOK)
+		want := maps.Clone(body)
+		want["replayed"] = replayed
+		encoded, err := common.Marshal(want)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(encoded), response.Body.String())
+	}
+	assert.Equal(t, http.StatusUnauthorized, communityWelfareCall(t, "adjust", grant, communityLotteryCharitySecret).Code)
+	for _, patch := range []map[string]any{
+		{"client_id": "invalid"}, {"actor_id": user.Id}, {"delta": 0}, {"delta": 1.1},
+		{"delta": 1000001}, {"delta": -1000001, "validity_days": 0}, {"delta": -1},
+		{"validity_days": 0}, {"validity_days": 366}, {"reason_hash": "reason"}, {"version": "stale"},
+		{"request_id": "7278d857-ff2e-17db-b51f-7d2b174b8f12"}, {"request_id": strings.ToUpper(grant["request_id"].(string))},
+	} {
+		body := maps.Clone(grant)
+		maps.Copy(body, patch)
+		call(body, http.StatusBadRequest)
+	}
+	for i, account := range []*model.User{user, &actor} {
+		blocked := maps.Clone(grant)
+		blocked["request_id"] = "d5692031-c407-4b06-a9f7-89485c61942" + strconv.Itoa(i)
+		require.NoError(t, db.Model(account).Update("status", common.UserStatusDisabled).Error)
+		call(blocked, http.StatusBadRequest)
+		require.NoError(t, db.Model(account).Update("status", common.UserStatusEnabled).Error)
+		call(blocked, http.StatusConflict)
+	}
+	apply(grant, false)
+	apply(grant, true)
+	for key, value := range map[string]any{"delta": 11, "user_id": other.Id, "actor_id": other.Id, "reason_hash": model.WalletReference("another reason"), "validity_days": 1} {
+		body := maps.Clone(grant)
+		body[key] = value
+		call(body, http.StatusConflict)
+	}
+	funded := readCommunityWallet(t, user.Id)
+	assert.Equal(t, "10", funded["adjustable_points"])
+	assert.Equal(t, "10", funded["charity_points"])
+	assert.InDelta(t, time.Now().Unix()+7*86400, funded["charity_expiring_at"], 5)
+	assert.NotEqual(t, grant["version"], funded["version"])
+
+	operation := model.WalletReference("welfare-reservation")
+	require.NoError(t, model.BeginWalletOperation(user.Id, operation, model.WalletCommunity, 250, 0))
+	deduct := maps.Clone(grant)
+	deduct["request_id"], deduct["delta"], deduct["validity_days"] = "92ce8d17-39df-49e2-8dad-5c916030d66b", -7, 0
+	deduct["version"] = funded["version"]
+	call(deduct, http.StatusConflict) // the reservation made the old preview stale
+	now := time.Now().Unix()
+	lots := []model.UnifiedWalletLot{
+		{Source: "community_lottery", InitialQuota: 200, InitialPoints: 2, RemainingQuota: 200, ExpiresAt: now + 3600},
+		{Source: "qxchat_legacy", InitialQuota: 200, InitialPoints: 2, RemainingQuota: 200, ExpiresAt: now + 60},
+		{Source: "community_lottery", InitialQuota: 100, InitialPoints: 2, RemainingQuota: 100, ExpiresAt: now + 120},
+		{Source: "community_lottery", InitialQuota: 500, InitialPoints: 5, RemainingQuota: 500, ExpiresAt: now - 60},
+	}
+	for i := range lots {
+		lots[i].UserID, lots[i].Kind, lots[i].Reference = user.Id, model.WalletCharity, model.WalletReference("adjust", strconv.Itoa(i))
+	}
+	require.NoError(t, db.Create(&lots).Error)
+	reserved := readCommunityWallet(t, user.Id)
+	assert.Equal(t, "9.5", reserved["adjustable_points"])
+	assert.Equal(t, "13.5", reserved["charity_points"])
+	assert.Equal(t, "2.5", reserved["reserved_points"])
+	deduct["request_id"] = "976607c8-dd85-42f8-afd8-a5ba83b9548b"
+	deduct["version"], deduct["delta"] = reserved["version"], -10
+	call(deduct, http.StatusConflict)
+	require.Equal(t, reserved, readCommunityWallet(t, user.Id), "overdraw must roll back all changes")
+	deduct["delta"] = -9
+	call(deduct, http.StatusConflict)
+	deduct["request_id"] = "2da68401-2783-4cc6-99dc-b55883e0d9df"
+	apply(deduct, false)
+	apply(deduct, true)
+	assert.Equal(t, "0.5", readCommunityWallet(t, user.Id)["adjustable_points"])
+	require.NoError(t, model.ChangeWalletOperation(user.Id, operation, 0, "refunded", true))
+	require.NoError(t, db.Model(&actor).Update("status", common.UserStatusDisabled).Error)
+	apply(grant, true)
+	final := readCommunityWallet(t, user.Id)
+	assert.Equal(t, "3", final["adjustable_points"])
+	assert.Equal(t, "7", final["charity_points"])
+	assert.Equal(t, "45.67", final["permanent_points"])
+	for _, key := range []string{"charity_spent", "permanent_spent", "reserved_points", "gateway_used_points"} {
+		assert.Equal(t, "0", final[key], key)
+	}
+	var balances []int64
+	require.NoError(t, db.Model(&model.UnifiedWalletLot{}).Where("user_id = ?", user.Id).Order("id").Pluck("remaining_quota", &balances).Error)
+	assert.Equal(t, []int64{300, 0, 200, 100, 500}, balances, "only eligible lots can be deducted, earliest expiry first")
+	var changes []int64
+	require.NoError(t, db.Model(&model.UnifiedWalletEntry{}).Where("user_id = ? AND event IN ?", user.Id, []string{"admin_grant", "admin_deduct"}).Order("id").Pluck("quota_delta", &changes).Error)
+	assert.Equal(t, []int64{1000, -200, -700}, changes, "no duplicate or failed adjustment entries")
+	require.NoError(t, db.First(user, user.Id).Error)
+	assert.Equal(t, 4567, user.Quota)
+	assert.Zero(t, user.UsedQuota)
+}
+
+func TestCommunityWelfareReconcile(t *testing.T) {
+	actor := setupCommunityLotteryWalletTest(t)
+	t.Setenv("COMMUNITY_WELFARE_ADMIN_SECRET", communityAdminWalletSecret)
+	user := model.User{Username: "no-account", AffCode: "no-account", Status: common.UserStatusEnabled, Quota: 2300}
+	require.NoError(t, model.DB.Create(&user).Error)
+	body := map[string]any{
+		"client_id": communityTestOrigin, "user_id": user.Id, "actor_id": actor.Id,
+		"request_id": "dc388dcb-2277-4144-b030-fc482186030b", "delta": 12, "validity_days": 5,
+		"version": readCommunityWallet(t, user.Id)["version"], "reason_hash": model.WalletReference("timeout"),
+	}
+	call := func(action string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := communityWelfareCall(t, action, body, communityAdminWalletSecret)
+		require.Equal(t, code, response.Code, response.Body.String())
+		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+		if code == http.StatusConflict {
+			assert.JSONEq(t, `{"error":"welfare_adjust_conflict"}`, response.Body.String())
+		}
+		return response
+	}
+	assert.Equal(t, http.StatusUnauthorized, communityWelfareCall(t, "reconcile", body, communityLotteryCharitySecret).Code)
+	for _, shared := range []string{"COMMUNITY_LOTTERY_SECRET", "COMMUNITY_WALLET_SECRET", "QXCHAT_MIGRATION_SECRET",
+		"QXCHAT_SESSION_SECRET", "QXCHAT_IDENTITY_SECRET", "SESSION_SECRET", "CRYPTO_SECRET"} {
+		t.Run(shared, func(t *testing.T) {
+			t.Setenv(shared, communityAdminWalletSecret)
+			for _, action := range []string{"adjust", "reconcile"} {
+				response := communityWelfareCall(t, action, body, communityAdminWalletSecret)
+				require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			}
+		})
+	}
+	// The original request timed out before its transaction. Reconciliation
+	// must still be able to seal the order while both accounts are disabled.
+	data, err := common.Marshal(body)
+	require.NoError(t, err)
+	var input model.CommunityWelfareAdjustment
+	require.NoError(t, common.Unmarshal(data, &input))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = model.AdjustCommunityWelfare(ctx, input)
+	require.ErrorIs(t, err, context.Canceled)
+	setStatus := func(status int) {
+		t.Helper()
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id IN ?", []int{actor.Id, user.Id}).Update("status", status).Error)
+	}
+	setStatus(common.UserStatusDisabled)
+	call("reconcile", http.StatusConflict)
+	setStatus(common.UserStatusEnabled)
+	call("reconcile", http.StatusConflict)
+	call("adjust", http.StatusConflict)
+	for _, table := range []any{&model.UnifiedWalletAccount{}, &model.UnifiedWalletLot{}, &model.UnifiedWalletEntry{}} {
+		var count int64
+		require.NoError(t, model.DB.Model(table).Where("user_id = ?", user.Id).Count(&count).Error)
+		assert.Zero(t, count, "unexpected wallet side effect in %T", table)
+	}
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	assert.Equal(t, 2300, user.Quota)
+
+	// A lost success response is recovered from the terminal receipt even if
+	// the target and the actor are no longer enabled, with no second grant.
+	body["request_id"] = "d4020b5e-22b1-4932-8e29-3200d9cf16c1"
+	call("adjust", http.StatusOK)
+	setStatus(common.UserStatusDisabled)
+	body["delta"] = 13
+	call("reconcile", http.StatusConflict)
+	body["delta"] = 12
+	want := maps.Clone(body)
+	want["replayed"] = true
+	encoded, err := common.Marshal(want)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(encoded), call("reconcile", http.StatusOK).Body.String())
+	setStatus(common.UserStatusEnabled)
+	assert.Equal(t, "12", readCommunityWallet(t, user.Id)["adjustable_points"])
+}
+
+func TestCommunityWelfareAdjustConcurrent(t *testing.T) {
+	user := setupCommunityLotteryWalletTest(t)
+	if common.MainDatabaseType() != common.DatabaseTypeSQLite {
+		connections, err := model.DB.DB()
+		require.NoError(t, err)
+		connections.SetMaxOpenConns(2)
+	}
+	actor := model.User{Username: "welfare-actor", AffCode: "welfare-actor", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&actor).Error)
+	type result struct {
+		replayed bool
+		err      error
+	}
+	race := func(delta int64, days int, id1, id2 string) {
+		t.Helper()
+		version := readCommunityWallet(t, user.Id)["version"].(string)
+		start, done := make(chan struct{}), make(chan result, 2)
+		for _, id := range []string{id1, id2} {
+			go func() {
+				<-start
+				replayed, err := model.AdjustCommunityWelfare(t.Context(), model.CommunityWelfareAdjustment{
+					UserID: user.Id, ActorID: actor.Id, Delta: delta, ValidityDays: days,
+					RequestID: id, Version: version, ReasonHash: model.WalletReference("concurrent"),
+				})
+				done <- result{replayed, err}
+			}()
+		}
+		close(start)
+		second := result{replayed: true}
+		if id1 != id2 {
+			second = result{err: model.ErrWalletConflict}
+		}
+		require.ElementsMatch(t, []result{{}, second}, []result{<-done, <-done})
+	}
+	const grantID = "8e3f7823-9f0d-48ae-b327-10ca40e307ad"
+	race(10, 1, grantID, grantID)
+	assert.Equal(t, "10", readCommunityWallet(t, user.Id)["adjustable_points"])
+	race(-8, 0, "12c36b32-17ce-46a1-ac08-78dc04da21b9", "ab39e77d-65d9-46bb-a08a-941fc0be5c05")
+	assert.Equal(t, "2", readCommunityWallet(t, user.Id)["adjustable_points"])
+
+	// Racing a late debit against reconciliation has only two legal outcomes:
+	// both see a rejection, or reconciliation sees the committed debit.
+	input := model.CommunityWelfareAdjustment{
+		UserID: user.Id, ActorID: actor.Id, Delta: -1, RequestID: "b2ac6f0f-62a1-45c7-bf7c-76682eddf639",
+		Version: readCommunityWallet(t, user.Id)["version"].(string), ReasonHash: model.WalletReference("late"),
+	}
+	start := make(chan struct{})
+	adjusted := make(chan result, 1)
+	go func() {
+		<-start
+		replayed, err := model.AdjustCommunityWelfare(t.Context(), input)
+		adjusted <- result{replayed, err}
+	}()
+	close(start)
+	replayed, err := model.ReconcileCommunityWelfare(t.Context(), input)
+	adjustment := <-adjusted
+	assert.False(t, adjustment.replayed)
+	if err == nil {
+		require.True(t, replayed)
+		require.NoError(t, adjustment.err)
+		assert.Equal(t, "1", readCommunityWallet(t, user.Id)["adjustable_points"])
+	} else {
+		require.ErrorIs(t, err, model.ErrWalletConflict)
+		require.ErrorIs(t, adjustment.err, model.ErrWalletConflict)
+		assert.Equal(t, "2", readCommunityWallet(t, user.Id)["adjustable_points"])
+	}
 }
 
 func TestCommunityLotteryCharityCredit(t *testing.T) {

@@ -676,51 +676,60 @@ func GetUnifiedWalletWithContext(ctx context.Context, userID int) (*UnifiedWalle
 		if err != nil {
 			return err
 		}
-		charity := decimal.Zero
-		expiring := decimal.Zero
-		for _, lot := range lots {
-			if lot.Kind != WalletCharity {
-				continue
-			}
-			if lot.InitialQuota <= 0 {
-				return ErrWalletInvariant
-			}
-			points := decimal.NewFromInt(lot.InitialPoints).Mul(decimal.NewFromInt(lot.RemainingQuota)).Div(decimal.NewFromInt(lot.InitialQuota))
-			charity = charity.Add(points)
-			if lot.ExpiresAt > 0 && (view.CharityExpiringAt == nil || lot.ExpiresAt < *view.CharityExpiringAt) {
-				expiry := lot.ExpiresAt
-				view.CharityExpiringAt = &expiry
-				expiring = points
-			} else if view.CharityExpiringAt != nil && lot.ExpiresAt == *view.CharityExpiringAt {
-				expiring = expiring.Add(points)
-			}
-		}
-		if view.CharityExpiringAt != nil {
-			amount := expiring.Truncate(6).String()
-			view.CharityExpiringPoints = &amount
-		}
-		view.CharityPoints = charity.Truncate(6).String()
-		view.PermanentPoints = decimal.NewFromInt(max(int64(0), int64(user.Quota))).Div(decimal.NewFromInt(rate)).Truncate(6).String()
-		return nil
+		return fillWalletPoints(view, lots, rate)
 	})
 	if err == nil {
-		// No local wallet lock is held while reading the source balance.
-		shared, sourceErr := qxchatWalletBalance(db, userID)
-		if sourceErr != nil {
-			return nil, sourceErr
-		}
-		local, parseErr := decimal.NewFromString(view.CharityPoints)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		view.CharityPoints = local.Add(shared.Points).Truncate(6).String()
-		if shared.Points.IsPositive() && shared.ExpiresAt != nil && (view.CharityExpiringAt == nil || *shared.ExpiresAt <= *view.CharityExpiringAt) {
-			view.CharityExpiringAt = shared.ExpiresAt
-			// The shared source gives no per-batch amount for its earliest expiry.
-			view.CharityExpiringPoints = nil
-		}
+		err = addSharedWalletPoints(db, userID, view)
 	}
 	return view, err
+}
+
+func fillWalletPoints(view *UnifiedWalletView, lots []UnifiedWalletLot, rate int64) error {
+	charity := decimal.Zero
+	expiring := decimal.Zero
+	for _, lot := range lots {
+		if lot.Kind != WalletCharity {
+			continue
+		}
+		if lot.InitialQuota <= 0 {
+			return ErrWalletInvariant
+		}
+		points := decimal.NewFromInt(lot.InitialPoints).Mul(decimal.NewFromInt(lot.RemainingQuota)).Div(decimal.NewFromInt(lot.InitialQuota))
+		charity = charity.Add(points)
+		if lot.ExpiresAt > 0 && (view.CharityExpiringAt == nil || lot.ExpiresAt < *view.CharityExpiringAt) {
+			expiry := lot.ExpiresAt
+			view.CharityExpiringAt = &expiry
+			expiring = points
+		} else if view.CharityExpiringAt != nil && lot.ExpiresAt == *view.CharityExpiringAt {
+			expiring = expiring.Add(points)
+		}
+	}
+	if view.CharityExpiringAt != nil {
+		amount := expiring.Truncate(6).String()
+		view.CharityExpiringPoints = &amount
+	}
+	view.CharityPoints = charity.Truncate(6).String()
+	view.PermanentPoints = decimal.NewFromInt(max(int64(0), view.TotalAPIQuota)).Div(decimal.NewFromInt(rate)).Truncate(6).String()
+	return nil
+}
+
+func addSharedWalletPoints(db *gorm.DB, userID int, view *UnifiedWalletView) error {
+	// No local wallet lock is held while reading the source balance.
+	shared, sourceErr := qxchatWalletBalance(db, userID)
+	if sourceErr != nil {
+		return sourceErr
+	}
+	local, parseErr := decimal.NewFromString(view.CharityPoints)
+	if parseErr != nil {
+		return parseErr
+	}
+	view.CharityPoints = local.Add(shared.Points).Truncate(6).String()
+	if shared.Points.IsPositive() && shared.ExpiresAt != nil && (view.CharityExpiringAt == nil || *shared.ExpiresAt <= *view.CharityExpiringAt) {
+		view.CharityExpiringAt = shared.ExpiresAt
+		// The shared source gives no per-batch amount for its earliest expiry.
+		view.CharityExpiringPoints = nil
+	}
+	return nil
 }
 
 func GetUnifiedWalletLots(userID int, before int64) (*UnifiedWalletLotsView, error) {
