@@ -765,9 +765,9 @@ func TestCCompatibleVideoRemoval(t *testing.T) {
 	require.NoError(t, err)
 	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "c-compatible"})
 	require.NoError(t, err)
-	t.Run("host rejects source above 64 MiB before reading", func(t *testing.T) {
+	t.Run("host rejects source above 200 MiB before reading", func(t *testing.T) {
 		form := &multipart.Form{File: map[string][]*multipart.FileHeader{
-			"input_videos": {{Size: 64<<20 + 1}},
+			"input_videos": {{Size: maxVideoReferenceBytes + 1}},
 		}}
 		_, err := measureVideoSource(map[string]any{"fileRef": pluginruntime.FileReference("input_videos", 0)}, form)
 		require.ErrorContains(t, err, "upload size limit")

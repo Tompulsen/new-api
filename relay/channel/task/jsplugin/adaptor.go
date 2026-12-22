@@ -415,7 +415,7 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 func maxInlineFileBytes() int64 {
 	limitMB := constant.MaxFileDownloadMB
 	if limitMB <= 0 {
-		limitMB = 64
+		limitMB = 200
 	}
 	return int64(limitMB) << 20
 }

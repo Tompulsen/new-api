@@ -60,7 +60,7 @@ export type SigningInput = string | ArrayBuffer | ArrayBufferView;
 export type DigestEncoding = "hex" | "base64" | "base64url" | "bytes";
 export type FileReference = Readonly<{ref: string; field: string; filename: string; mimeType: string; size: number}>;
 export type FilePlaceholder = Readonly<{__fileRef: string; encoding: "base64" | "dataUrl"; mimeType?: string; maxBytes?: number}>;
-/** Resolve after reservation. Sora JSON uploads images (20 MiB); async-compatible uploads file IDs (image 16 MiB, video/audio 64 MiB); sd-compatible stores images (20 MiB) as gateway URLs valid for one hour. Total bounded by MAX_FILE_DOWNLOAD_MB. */
+/** Resolve after reservation. Sora JSON uploads images (20 MiB); async-compatible uploads file IDs (image 16 MiB, video 200 MiB, audio 64 MiB); sd-compatible stores images (20 MiB) as gateway URLs valid for one hour. Total bounded by MAX_FILE_DOWNLOAD_MB. */
 export type VideoUploadPlaceholder = Readonly<{__videoUpload: Readonly<({fileRef: string; dataUrl?: never} | {dataUrl: string; fileRef?: never}) & {/** async-compatible only; defaults to image. */ mediaType?: "image" | "video" | "audio"}>}>;
 export type DecodedBody =
   | Readonly<{kind: "json"; value: JSONValue}>

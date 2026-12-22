@@ -285,7 +285,7 @@ func isNull(data json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(data), []byte("null"))
 }
 
-// MaxBodyBytes is MAX_REQUEST_BODY_MB in bytes, 128 MB when unset: the
+// MaxBodyBytes is MAX_REQUEST_BODY_MB in bytes, 220 MB when unset: the
 // limit a client body is read with, which a patched body keeps as well.
 func MaxBodyBytes() int64 {
 	maxMB := constant.MaxRequestBodyMB

@@ -66,6 +66,7 @@ type videoReferenceUploader struct {
 
 var generationFileID = regexp.MustCompile(`^file_[A-Za-z0-9_-]{16,100}$`)
 var videoMediaID = regexp.MustCompile(`^med_[A-Za-z0-9_-]{1,200}$`)
+const maxVideoReferenceBytes int64 = 200 << 20
 
 func measureVideoReferenceSeconds(c *gin.Context, value any) (float64, error) {
 	body, _ := value.(map[string]any)
@@ -101,7 +102,7 @@ func measureVideoReferenceSeconds(c *gin.Context, value any) (float64, error) {
 }
 
 func measureVideoSource(source map[string]any, form *multipart.Form) (float64, error) {
-	limit := min(maxInlineFileBytes(), int64(64<<20))
+	limit := min(maxInlineFileBytes(), maxVideoReferenceBytes)
 	var data []byte
 	if ref, ok := source["fileRef"].(string); ok && form != nil {
 		field, index, valid := pluginruntime.ParseFileReference(ref)
@@ -268,11 +269,15 @@ func (u *videoReferenceUploader) resolve(c *gin.Context, placeholder map[string]
 	maxBytes := min(limit, 20<<20)
 	if async {
 		maxBytes = min(limit, 64<<20)
-		if mediaType == "image" {
+		if mediaType == "video" {
+			maxBytes = min(limit, maxVideoReferenceBytes)
+		} else if mediaType == "image" {
 			maxBytes = min(limit, 16<<20)
 		}
 	}
-	if cCompatible && mediaType != "image" {
+	if cCompatible && mediaType == "video" {
+		maxBytes = min(limit, maxVideoReferenceBytes)
+	} else if cCompatible && mediaType == "audio" {
 		maxBytes = min(limit, 64<<20)
 	}
 	var data []byte
