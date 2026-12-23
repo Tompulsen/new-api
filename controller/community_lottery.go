@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,20 +48,35 @@ func CommunityLotteryCredit(c *gin.Context) {
 			return
 		}
 		query, err := url.ParseQuery(c.Request.URL.RawQuery)
-		support := len(query["basis"]) == 1 && query.Get("basis") == "support"
-		wallet := len(query["basis"]) == 1 && query.Get("basis") == "wallet"
-		if err != nil || (len(query) != 2 && !(len(query) == 3 && (support || wallet))) ||
-			(len(query["basis"]) != 0 && !support && !wallet) || len(query["client_id"]) != 1 || len(query["user_id"]) != 1 || query.Get("client_id") != origin {
+		basis, ids := query.Get("basis"), query["user_id"]
+		if err != nil || len(query["client_id"]) != 1 || query.Get("client_id") != origin ||
+			len(query) != 2+len(query["basis"]) || len(query["basis"]) > 1 ||
+			(len(query["basis"]) == 1 && basis != "support" && basis != "wallet" && basis != "wallets") ||
+			len(ids) == 0 || len(ids) > model.CommunityWalletPageSize || (basis != "wallets" && len(ids) != 1) {
 			communitySSOError(c, http.StatusBadRequest, "invalid_request")
 			return
 		}
-		userID, err := strconv.ParseInt(query.Get("user_id"), 10, 64)
-		if err != nil || userID <= 0 || userID > common.MaxWalletQuota || strconv.FormatInt(userID, 10) != query.Get("user_id") {
-			communitySSOError(c, http.StatusBadRequest, "invalid_request")
+		userIDs := make([]int, 0, len(ids))
+		for _, raw := range ids {
+			id, err := strconv.Atoi(raw)
+			if err != nil || id <= 0 || id > common.MaxWalletQuota || strconv.Itoa(id) != raw || slices.Contains(userIDs, id) {
+				communitySSOError(c, http.StatusBadRequest, "invalid_request")
+				return
+			}
+			userIDs = append(userIDs, id)
+		}
+		if basis == "wallets" {
+			results, err := model.GetCommunityWalletSummaries(c.Request.Context(), userIDs)
+			if err != nil {
+				communitySSOError(c, http.StatusServiceUnavailable, "wallet_summary_failed")
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ready": true, "client_id": origin, "basis": basis, "quota_per_point": quotaPerPoint, "wallets": results})
 			return
 		}
-		if wallet {
-			result, err := model.GetCommunityWalletSummary(c.Request.Context(), int(userID))
+		userID := userIDs[0]
+		if basis == "wallet" {
+			result, err := model.GetCommunityWalletSummary(c.Request.Context(), userID)
 			if err != nil {
 				status := http.StatusServiceUnavailable
 				if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -72,8 +88,8 @@ func CommunityLotteryCredit(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"ready": true, "client_id": origin, "user_id": userID, "basis": "wallet", "quota_per_point": quotaPerPoint, "wallet": result})
 			return
 		}
-		if support {
-			result, err := model.GetCommunityLotterySupport(int(userID))
+		if basis == "support" {
+			result, err := model.GetCommunityLotterySupport(userID)
 			if err != nil {
 				status := http.StatusServiceUnavailable
 				if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrInvalidTopUpQuota) {
@@ -87,7 +103,7 @@ func CommunityLotteryCredit(c *gin.Context) {
 			c.JSON(http.StatusOK, capabilities)
 			return
 		}
-		consumption, err := model.GetCommunityLotteryConsumption(int(userID))
+		consumption, err := model.GetCommunityLotteryConsumption(userID)
 		if err != nil {
 			status := http.StatusServiceUnavailable
 			if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrInvalidTopUpQuota) {

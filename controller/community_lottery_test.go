@@ -838,6 +838,45 @@ func TestCommunityLotteryWalletBalances(t *testing.T) {
 		"adjustable_points": "14.52", "version": wallet["version"],
 	}, wallet)
 	assert.Equal(t, wallet, readCommunityWallet(t, user.Id))
+
+	// The directory gets the same balances as both individual detail views in
+	// one request. Preserve account ownership even with a missing ID between them.
+	query := url.Values{
+		"client_id": {communityTestOrigin}, "basis": {"wallets"},
+		"user_id": {strconv.Itoa(other.Id), strconv.Itoa(other.Id + 99), strconv.Itoa(user.Id)},
+	}
+	response := communityWalletGet(query.Encode(), communityLotteryCharitySecret)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+	var batch map[string]any
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &batch))
+	otherWallet := readCommunityWallet(t, other.Id)
+	otherWallet["user_id"], wallet["user_id"] = float64(other.Id), float64(user.Id)
+	assert.Equal(t, map[string]any{
+		"ready": true, "client_id": communityTestOrigin, "quota_per_point": float64(100),
+		"basis": "wallets", "wallets": []any{otherWallet, wallet},
+	}, batch)
+	assert.Equal(t, http.StatusUnauthorized, communityWalletGet(query.Encode(), "invalid").Code)
+	query.Del("user_id")
+	for _, invalid := range []string{"", "&user_id=1&user_id=1", "&user_id=1&user_id=01", "&user_id=4&basis=wallets", "&user_id=3&extra=1"} {
+		assert.Equal(t, http.StatusBadRequest, communityWalletGet(query.Encode()+invalid, communityLotteryCharitySecret).Code, invalid)
+	}
+	query["user_id"] = []string{strconv.Itoa(user.Id), strconv.Itoa(other.Id)}
+	remaining := make([]model.User, 28)
+	for i := range remaining {
+		name := "page-" + strconv.Itoa(i)
+		remaining[i] = model.User{Username: name, AffCode: name, Status: common.UserStatusEnabled}
+	}
+	require.NoError(t, db.Create(&remaining).Error)
+	for _, member := range remaining {
+		query.Add("user_id", strconv.Itoa(member.Id))
+	}
+	response = communityWalletGet(query.Encode(), communityLotteryCharitySecret)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &batch))
+	assert.Len(t, batch["wallets"], 30)
+	query.Add("user_id", strconv.Itoa(remaining[len(remaining)-1].Id+1))
+	assert.Equal(t, http.StatusBadRequest, communityWalletGet(query.Encode(), communityLotteryCharitySecret).Code)
 }
 
 const communityAdminWalletSecret = "test-only-community-welfare-adjustment-secret"

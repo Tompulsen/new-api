@@ -719,6 +719,10 @@ func addSharedWalletPoints(db *gorm.DB, userID int, view *UnifiedWalletView) err
 	if sourceErr != nil {
 		return sourceErr
 	}
+	return mergeSharedWalletPoints(view, shared)
+}
+
+func mergeSharedWalletPoints(view *UnifiedWalletView, shared sharedWalletSnapshot) error {
 	local, parseErr := decimal.NewFromString(view.CharityPoints)
 	if parseErr != nil {
 		return parseErr

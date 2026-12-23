@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -55,10 +56,18 @@ type sharedWalletSnapshot struct {
 }
 
 func qxchatWalletBalance(tx *gorm.DB, userID int) (sharedWalletSnapshot, error) {
-	result := sharedWalletSnapshot{Points: decimal.Zero}
 	identity, err := sharedWalletIdentity(tx, userID)
 	if err != nil || identity == nil {
-		return result, err
+		return sharedWalletSnapshot{Points: decimal.Zero}, err
+	}
+	return readQXChatBalance(tx.Statement.Context, *identity)
+}
+
+func readQXChatBalance(ctx context.Context, identity QXChatIdentity) (sharedWalletSnapshot, error) {
+	result := sharedWalletSnapshot{Points: decimal.Zero}
+	userID := identity.UserID
+	if identity.State != QXChatIdentityActive {
+		return result, ErrWalletUnavailable
 	}
 	var response struct {
 		SourceID  string `json:"source_id"`
@@ -67,7 +76,7 @@ func qxchatWalletBalance(tx *gorm.DB, userID int) (sharedWalletSnapshot, error) 
 		ExpiresAt *int64 `json:"expires_at"`
 	}
 	request := map[string]any{"action": "balance", "source_id": identity.SourceID, "newapi_user_id": userID, "authority_version": identity.AuthorityVersion}
-	if err := common.CallQXChatSource(tx.Statement.Context, common.QXChatSharedWalletPath, request, &response); err != nil {
+	if err := common.CallQXChatSource(ctx, common.QXChatSharedWalletPath, request, &response); err != nil {
 		return result, ErrWalletUnavailable
 	}
 	if response.SourceID != identity.SourceID || response.UserID != userID || !sharedPointsPattern.MatchString(response.Points) || (response.ExpiresAt != nil && *response.ExpiresAt <= 0) {
