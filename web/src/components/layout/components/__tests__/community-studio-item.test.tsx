@@ -108,23 +108,18 @@ it('uses the server-issued launch exactly once for a double click and binds the 
 it('uses only the trusted frame and skips authorize for a verified existing session', async () => {
   const client = await renderStudio(origin)
   const post = vi.spyOn(api, 'post').mockResolvedValue(success)
-  const frame = document.querySelector('iframe')?.contentWindow
-  const dialog = document.querySelector('dialog')
-  if (!frame || !dialog) throw new Error('Missing studio entry')
-  dialog.showModal = vi.fn()
-  dialog.close = vi.fn()
+  const bridge = document.querySelector('iframe')
+  const frame = bridge?.contentWindow
+  if (!frame) throw new Error('Missing studio entry')
+  expect(document.querySelector('dialog')).toBeNull()
+  expect(bridge).not.toBeVisible()
   const send = vi
     .spyOn(frame, 'postMessage')
     .mockImplementation((_data, options) => {
       expect(options?.targetOrigin).toBe(origin)
       const port = options?.transfer?.[0] as MessagePort
-      port.addEventListener('message', () => {
-        port.postMessage({ authenticated: true })
-        port.postMessage({ kind: 'video', draft: '' })
-        port.close()
-      })
-      port.start()
       port.postMessage({ ready: true })
+      port.close()
     })
   window.dispatchEvent(
     new MessageEvent('message', {
@@ -139,9 +134,8 @@ it('uses only the trusted frame and skips authorize for a verified existing sess
   await userEvent
     .setup()
     .click(await screen.findByRole('button', { name: 'Creation Studio' }))
-  await waitFor(() =>
-    expect(assign).toHaveBeenCalledWith(`${origin}/create/video`)
-  )
+  await waitFor(() => expect(assign).toHaveBeenCalledWith(`${origin}/create`))
+  expect(bridge).not.toBeVisible()
   expect(post).toHaveBeenCalledTimes(1)
   expect(send).toHaveBeenCalledTimes(1)
   client.clear()

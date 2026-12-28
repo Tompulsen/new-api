@@ -30,13 +30,13 @@ export function prepareStudio(frame: Window, origin: string, subject: string) {
     abort.abort()
     port1.close()
   }
-  function receive(timeout = 20000) {
+  function receive() {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const cancel = () => {
         clearTimeout(timer)
         reject(new Error('Studio unavailable'))
       }
-      const timer = setTimeout(cancel, timeout)
+      const timer = setTimeout(cancel, 20000)
       abort.signal.addEventListener('abort', cancel, { once: true })
       port1.addEventListener(
         'message',
@@ -62,44 +62,33 @@ export function prepareStudio(frame: Window, origin: string, subject: string) {
     const result = await prepared
     check()
     if (!/^[A-Za-z0-9_-]{43}$/.test(launchId)) throw new Error('Bad launch')
-    if (result.ready === true) {
-      port1.postMessage({ ready: true })
-    } else {
-      const search = communitySsoSearchSchema.parse({
-        launch_id: launchId,
-        client_id: origin,
-        redirect_uri: `${origin}/api/account/gateway/callback`,
-        response_type: 'code',
-        scope: 'chat_session',
-        expected_subject: subject,
-        state: result.state,
-        code_challenge: result.challenge,
-        code_challenge_method: 'S256',
-      })
-      const { data } = await api.post('/api/studio-sso/authorize', search, {
-        skipErrorHandler: true,
-        signal: abort.signal,
-      })
-      check()
-      const callback = new URL(communitySsoCallback(data.redirect_uri, search))
-      port1.postMessage({
-        state: search.state,
-        code: callback.searchParams.get('code'),
-      })
-    }
+    const target = `${origin}/create`
+    if (result.ready === true) return target
+    const search = communitySsoSearchSchema.parse({
+      launch_id: launchId,
+      client_id: origin,
+      redirect_uri: `${origin}/api/account/gateway/callback`,
+      response_type: 'code',
+      scope: 'chat_session',
+      expected_subject: subject,
+      state: result.state,
+      code_challenge: result.challenge,
+      code_challenge_method: 'S256',
+    })
+    const { data } = await api.post('/api/studio-sso/authorize', search, {
+      skipErrorHandler: true,
+      signal: abort.signal,
+    })
+    check()
+    const callback = new URL(communitySsoCallback(data.redirect_uri, search))
+    port1.postMessage({
+      state: search.state,
+      code: callback.searchParams.get('code'),
+    })
     if ((await receive()).authenticated !== true) {
       throw new Error('Login failed')
     }
-    const { kind, draft } = await receive(300000)
-    check()
-    if (
-      (kind !== 'image' && kind !== 'video') ||
-      typeof draft !== 'string' ||
-      (draft && !/^[a-f0-9-]{36}$/.test(draft))
-    ) {
-      throw new Error('Invalid draft')
-    }
-    return `${origin}/create${kind === 'video' ? '/video' : ''}${draft ? `#draft=${draft}` : ''}`
+    return target
   }
   return { close, finish }
 }

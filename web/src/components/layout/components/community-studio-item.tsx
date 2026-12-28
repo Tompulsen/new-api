@@ -17,13 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Loader2, Sparkles, X } from 'lucide-react'
+import { Loader2, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { Button } from '@/components/ui/button'
 import { SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
 import type { CommunitySsoConfig } from '@/features/auth/lib/community-sso-search'
 import { webLaunchUrl } from '@/features/auth/lib/web-launch'
@@ -35,7 +33,6 @@ import { prepareStudio } from './studio-channel'
 export function CommunityStudioItem({ label }: { label: string }) {
   const { t } = useTranslation()
   const [busy, setBusy] = useState(false)
-  const dialog = useRef<HTMLDialogElement>(null)
   const frame = useRef<HTMLIFrameElement>(null)
   const ready = useRef(false)
   const active = useRef<ReturnType<typeof prepareStudio> | null>(null)
@@ -62,7 +59,6 @@ export function CommunityStudioItem({ label }: { label: string }) {
       active.current.close()
       active.current = null
       ready.current = false
-      dialog.current?.close()
       setVersion((v) => v + 1)
     }
     setBusy(false)
@@ -117,12 +113,7 @@ export function CommunityStudioItem({ label }: { label: string }) {
             }
           }
           function begin() {
-            if (
-              !ready.current ||
-              !frame.current?.contentWindow ||
-              !dialog.current?.showModal ||
-              !origin
-            ) {
+            if (!ready.current || !frame.current?.contentWindow || !origin) {
               return
             }
             active.current = prepareStudio(
@@ -130,7 +121,6 @@ export function CommunityStudioItem({ label }: { label: string }) {
               origin,
               String(userId)
             )
-            dialog.current.showModal()
           }
           try {
             begin()
@@ -171,40 +161,21 @@ export function CommunityStudioItem({ label }: { label: string }) {
         )}
         <span className='min-w-0 flex-1 truncate'>{label}</span>
       </SidebarMenuButton>
-      {/* Keep the same browsing context mounted while closed for prewarming. */}
       {origin &&
         URL.canParse(origin) &&
         new URL(origin).origin === origin &&
         origin !== window.location.origin &&
-        !data?.creation_config_error &&
-        createPortal(
-          <dialog
-            ref={dialog}
-            aria-label={label}
-            onCancel={reset}
-            className='fixed inset-0 m-0 h-dvh max-h-none w-screen max-w-none border-0 p-0'
-          >
-            <iframe
-              key={`${origin}:${userId}:${version}`}
-              title={label}
-              ref={frame}
-              className='h-full w-full border-0'
-              referrerPolicy='no-referrer'
-              // oxlint-disable-next-line react/iframe-missing-sandbox -- Cross-origin only; the bridge needs its own cookies and tab storage.
-              sandbox='allow-scripts allow-same-origin'
-              src={`${origin}/studio-entry.html`}
-            />
-            <Button
-              variant='ghost'
-              size='icon'
-              aria-label={t('Close')}
-              onClick={reset}
-              className='absolute end-4 top-4'
-            >
-              <X />
-            </Button>
-          </dialog>,
-          document.body
+        !data?.creation_config_error && (
+          <iframe
+            key={`${origin}:${userId}:${version}`}
+            title={label}
+            ref={frame}
+            hidden
+            referrerPolicy='no-referrer'
+            // oxlint-disable-next-line react/iframe-missing-sandbox -- Cross-origin only; the bridge needs its own cookies and tab storage.
+            sandbox='allow-scripts allow-same-origin'
+            src={`${origin}/studio-entry.html`}
+          />
         )}
     </SidebarMenuItem>
   )
