@@ -100,11 +100,53 @@ it('uses the server-issued launch exactly once for a double click and binds the 
   )
   expect(assign).toHaveBeenCalledTimes(1)
   expect(assign).toHaveBeenCalledWith(
-    `${origin  }/api/account/gateway/start?launch_id=${  launchId  }&subject=27`
+    `${origin}/api/account/gateway/start?launch_id=${launchId}&subject=27`
   )
   expect(consumeWebLaunch(launchId, origin, '27')).toBe(true)
   client.clear()
 })
+it('uses only the trusted frame and skips authorize for a verified existing session', async () => {
+  const client = await renderStudio(origin)
+  const post = vi.spyOn(api, 'post').mockResolvedValue(success)
+  const frame = document.querySelector('iframe')?.contentWindow
+  const dialog = document.querySelector('dialog')
+  if (!frame || !dialog) throw new Error('Missing studio entry')
+  dialog.showModal = vi.fn()
+  dialog.close = vi.fn()
+  const send = vi
+    .spyOn(frame, 'postMessage')
+    .mockImplementation((_data, options) => {
+      expect(options?.targetOrigin).toBe(origin)
+      const port = options?.transfer?.[0] as MessagePort
+      port.addEventListener('message', () => {
+        port.postMessage({ authenticated: true })
+        port.postMessage({ kind: 'video', draft: '' })
+        port.close()
+      })
+      port.start()
+      port.postMessage({ ready: true })
+    })
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      origin,
+      source: frame,
+      data: 'studio-ready-v1',
+    })
+  )
+  expect(send).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
+  const assign = mockNavigation()
+  await userEvent
+    .setup()
+    .click(await screen.findByRole('button', { name: 'Creation Studio' }))
+  await waitFor(() =>
+    expect(assign).toHaveBeenCalledWith(`${origin}/create/video`)
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(send).toHaveBeenCalledTimes(1)
+  client.clear()
+})
+
 it('explains configuration errors rather than hiding the entry', async () => {
   const client = await renderStudio('', true)
   const post = vi.spyOn(api, 'post').mockResolvedValue(success)
