@@ -58,6 +58,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/verify/methods":             accessTokenAnyRule,
 	"POST /api/verify":                    accessTokenAnyRule,
 	"POST /api/community-sso/authorize":   accessTokenSessionRule,
+	"POST /api/studio-sso/launch":         accessTokenSessionRule,
 	"POST /api/studio-sso/authorize":      accessTokenSessionRule,
 
 	// router/api-router.go: /api/user (self)

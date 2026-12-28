@@ -13,28 +13,69 @@ import (
 
 const studioCodePurpose = "studio_sso_session"
 
+const studioLaunchPurpose = "studio_launch"
+
 type studioGrant struct {
 	communityGrant
 	ExpectedUser int `json:"expected_user"`
 }
 
+func CreateStudioLaunch(identity AuthSessionIdentity, audience string) (string, error) {
+	if audience == "" || strings.HasPrefix(identity.SessionID, "pat:") {
+		return "", ErrAuthFlowInvalid
+	}
+	return issueStudioFlow(identity, studioLaunchPurpose, studioGrant{communityGrant{identity, audience, ""}, identity.UserID}, "")
+}
+
 func CreateStudioGrant(identity AuthSessionIdentity, origin, challenge string, expectedUser int) (string, error) {
+	return createStudioGrant(identity, origin, challenge, expectedUser, "")
+}
+
+func CreateStudioGrantFromLaunch(identity AuthSessionIdentity, audience, challenge string, expectedUser int, launch string) (string, error) {
+	if !communityOpaque.MatchString(launch) {
+		return "", ErrAuthFlowInvalid
+	}
+	return createStudioGrant(identity, audience, challenge, expectedUser, launch)
+}
+
+func createStudioGrant(identity AuthSessionIdentity, origin, challenge string, expectedUser int, launch string) (string, error) {
 	if origin == "" || !communityOpaque.MatchString(challenge) || expectedUser != identity.UserID || expectedUser <= 0 || strings.HasPrefix(identity.SessionID, "pat:") {
 		return "", ErrAuthFlowInvalid
 	}
-	payload, err := json.Marshal(studioGrant{communityGrant{identity, origin, challenge}, expectedUser})
+	return issueStudioFlow(identity, studioCodePurpose, studioGrant{communityGrant{identity, origin, challenge}, expectedUser}, launch)
+}
+
+func issueStudioFlow(identity AuthSessionIdentity, purpose string, grant studioGrant, launch string) (string, error) {
+	payload, err := json.Marshal(grant)
 	if err != nil {
 		return "", err
 	}
 	var code string
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		if err := ValidateAuthSessionWithTx(tx, identity); err != nil {
-			return err
-		}
+	issue := func(tx *gorm.DB) error {
 		var err error
-		code, _, err = createAuthFlowWithTx(tx, AuthFlowCreate{Purpose: studioCodePurpose, UserId: identity.UserID, SessionId: identity.SessionID, Payload: string(payload), ExpiresAt: time.Now().Add(2 * time.Minute)})
+		code, _, err = createAuthFlowWithTx(tx, AuthFlowCreate{Purpose: purpose, UserId: identity.UserID, SessionId: identity.SessionID, Payload: string(payload), ExpiresAt: time.Now().Add(2 * time.Minute)})
 		return err
-	})
+	}
+	if launch == "" {
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if err := ValidateAuthSessionWithTx(tx, identity); err != nil {
+				return err
+			}
+			return issue(tx)
+		})
+	} else {
+		match := AuthFlowMatch{Purpose: studioLaunchPurpose, UserId: identity.UserID, SessionId: identity.SessionID}
+		_, err = ConsumeAuthFlowWithAction(launch, match, func(tx *gorm.DB, flow *AuthFlow) error {
+			bound, err := validateCommunityGrant(tx, flow, grant.Origin)
+			if err != nil {
+				return err
+			}
+			if bound.AuthSessionIdentity != identity {
+				return ErrAuthFlowInvalid
+			}
+			return issue(tx)
+		})
+	}
 	return code, err
 }
 

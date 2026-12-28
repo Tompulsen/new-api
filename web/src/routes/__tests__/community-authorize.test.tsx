@@ -31,12 +31,14 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import type { CommunitySsoConfig } from '@/features/auth/lib/community-sso-search'
+import { webLaunchUrl } from '@/features/auth/lib/web-launch'
 import { api } from '@/lib/api'
 import { Route } from '@/routes/community-authorize'
 import { useAuthStore } from '@/stores/auth-store'
 
 let client: QueryClient
 afterEach(() => {
+  vi.unstubAllGlobals()
   cleanup()
   client?.clear()
   vi.restoreAllMocks()
@@ -46,7 +48,8 @@ afterEach(() => {
 async function renderAuthorization(
   profileKind: 'independent' | 'original' | 'error' = 'independent',
   qxchat = true,
-  profileWait?: Promise<void>
+  profileWait?: Promise<void>,
+  webLaunch?: string
 ) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   useAuthStore.getState().auth.setUser({
@@ -76,6 +79,7 @@ async function renderAuthorization(
         enabled: true,
         community_origin: 'https://qx.example',
         studio_origin: '',
+        creation_origin: 'https://studio.example',
         community_origins: ['https://qx.example'],
         qxchat_origins: qxchat ? ['https://qx.example'] : [],
       },
@@ -90,6 +94,16 @@ async function renderAuthorization(
     code_challenge: 'c'.repeat(43),
     code_challenge_method: 'S256',
   })
+  if (webLaunch) {
+    search.set('launch_id', webLaunch)
+    search.set('client_id', 'https://studio.example')
+    search.set(
+      'redirect_uri',
+      'https://studio.example/api/account/gateway/callback'
+    )
+    search.set('scope', 'chat_session')
+    search.set('expected_subject', '690')
+  }
   const destination = `/community-authorize?${search}`
   const root = createRootRoute({ component: Outlet })
   const router = createRouter({
@@ -225,6 +239,57 @@ it('keeps community authorization separate from the QXChat account choice', asyn
   ).not.toBeInTheDocument()
   expect(api.get).not.toHaveBeenCalledWith(
     '/api/user/qxchat',
+    expect.anything()
+  )
+})
+
+it('starts Web authorization once without a second user action', async () => {
+  const launch = new URL(
+    webLaunchUrl('https://studio.example', 690, 'L'.repeat(43))
+  )
+  const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('offline'))
+  await renderAuthorization(
+    'original',
+    false,
+    undefined,
+    launch.searchParams.get('launch_id') ?? ''
+  )
+  expect(await screen.findByText('Login failed')).toBeVisible()
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(post).toHaveBeenCalledWith(
+    '/api/studio-sso/authorize',
+    expect.objectContaining({ expected_subject: '690' }),
+    expect.anything()
+  )
+})
+
+it('does not silently grant access to a copied launch URL', async () => {
+  const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('unexpected'))
+  await renderAuthorization('original', false, undefined, 'x'.repeat(43))
+  expect(await screen.findByText('Login failed')).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('replaces the authorization page with the verified community callback on success', async () => {
+  const id = 'Z'.repeat(43)
+  webLaunchUrl('https://studio.example', 690, id)
+  const callback = `https://studio.example/api/account/gateway/callback?code=${'A'.repeat(43)}&state=${'s'.repeat(43)}`
+  const replace = vi.fn()
+  vi.stubGlobal(
+    'window',
+    Object.create(window, {
+      location: { value: { ...window.location, replace } },
+    })
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { redirect_uri: callback } })
+  await renderAuthorization('original', false, undefined, id)
+  await waitFor(() => expect(replace).toHaveBeenCalledWith(callback))
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(post).toHaveBeenCalledWith(
+    '/api/studio-sso/authorize',
+    expect.objectContaining({ launch_id: id, expected_subject: '690' }),
     expect.anything()
   )
 })

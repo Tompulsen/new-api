@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -276,4 +277,95 @@ func TestStudioSSOMultipleOriginsStayIsolated(t *testing.T) {
 			require.Equal(t, 400, communityTestCall(t, body, identity, StudioSSOAuthorize).Code)
 		})
 	}
+}
+
+func TestStudioSSONativeCommunityCallbackIsolation(t *testing.T) {
+	user, identity := setupCommunitySSOTest(t)
+	t.Setenv("COMMUNITY_SSO_ORIGIN", communityTestOrigin)
+	t.Setenv("STUDIO_SSO_ORIGIN", communityTestOrigin)
+	t.Setenv("COMMUNITY_SSO_ALLOWED_ORIGINS", "https://other.example")
+	const callback = communityTestOrigin + "/api/account/gateway/callback"
+	request := communityTestRequest()
+	request["scope"] = "chat_session"
+	request["expected_subject"] = strconv.Itoa(user.Id)
+	for _, origin := range []string{"https://other.example", "https://community.example.evil"} {
+		request["client_id"] = origin
+		request["redirect_uri"] = origin + "/api/account/gateway/callback"
+		require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+	}
+	request["client_id"] = communityTestOrigin
+	request["redirect_uri"] = callback + "?next=/elsewhere"
+	require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+	request["redirect_uri"] = callback
+	require.Equal(t, 403, communityTestCall(t, request, identity, StudioSSOLaunch).Code)
+	launch := func() string {
+		r := communityTestCall(t, request, identity, func(c *gin.Context) {
+			c.Request.Host = "gateway.example"
+			c.Request.Header.Set("Origin", "http://gateway.example")
+			StudioSSOLaunch(c)
+		})
+		require.Equal(t, 200, r.Code)
+		var result struct {
+			Data map[string]string `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(r.Body.Bytes(), &result))
+		require.Equal(t, communityTestOrigin, result.Data["creation_origin"])
+		require.Regexp(t, communitySSOOpaque, result.Data["launch_id"])
+		return result.Data["launch_id"]
+	}
+	request["launch_id"] = launch()
+	require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("user_id = ? AND purpose = ?", user.Id, "studio_launch").Update("expires_at", time.Now().Add(-time.Minute)).Error)
+	require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+	request["launch_id"] = launch()
+	other := identity
+	other.SessionID += "-other"
+	require.Equal(t, 400, communityTestCall(t, request, other, StudioSSOAuthorize).Code)
+	other = identity
+	other.SessionVersion++
+	require.Equal(t, 400, communityTestCall(t, request, other, StudioSSOAuthorize).Code)
+	request["redirect_uri"] = communityTestOrigin + "/api/new-api/community/callback"
+	require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+	request["redirect_uri"] = callback
+	response := communityTestCall(t, request, identity, StudioSSOAuthorize)
+	require.Equal(t, 200, response.Code)
+	require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+	var result map[string]string
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	u, err := url.Parse(result["redirect_uri"])
+	require.NoError(t, err)
+	require.Equal(t, callback, u.Scheme+"://"+u.Host+u.Path)
+	require.Equal(t, request["state"], u.Query().Get("state"))
+	body := map[string]string{"grant_type": "authorization_code", "client_id": communityTestOrigin, "expected_subject": request["expected_subject"], "code": u.Query().Get("code"), "code_verifier": communityTestVerifier}
+	exchange := func(target string) int {
+		body["redirect_uri"] = target
+		return studioTokenRequest(t, "https://gateway.example/api/studio-sso/token", "application/json", []string{"https://gateway.example"}, "", body).Code
+	}
+	require.Equal(t, 400, exchange(communityTestOrigin+"/api/new-api/community/callback"))
+	require.Equal(t, 200, exchange(callback))
+	require.Equal(t, 400, exchange(callback))
+}
+
+func TestStudioSSORejectsMissingLaunch(t *testing.T) {
+	user, identity := setupCommunitySSOTest(t)
+	t.Setenv("COMMUNITY_SSO_ORIGIN", communityTestOrigin)
+	request := communityTestRequest()
+	request["scope"] = "chat_session"
+	request["expected_subject"] = strconv.Itoa(user.Id)
+	request["redirect_uri"] = communityTestOrigin + "/api/account/gateway/callback"
+	require.Equal(t, 400, communityTestCall(t, request, identity, StudioSSOAuthorize).Code)
+}
+
+func TestStudioSSOMissingPrimaryOrigin(t *testing.T) {
+	t.Setenv("COMMUNITY_SSO_ORIGIN", "")
+	t.Setenv("COMMUNITY_SSO_ALLOWED_ORIGINS", "https://other.example")
+	res := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(res)
+	CommunitySSOConfig(c)
+	var config struct {
+		Error  bool   `json:"creation_config_error"`
+		Origin string `json:"creation_origin"`
+	}
+	require.NoError(t, common.Unmarshal(res.Body.Bytes(), &config))
+	require.Empty(t, config.Origin)
+	require.True(t, config.Error)
 }

@@ -320,3 +320,40 @@ describe('model pricing badge', () => {
     expect(badgedEntries()).toHaveLength(0)
   })
 })
+
+describe('Creation Studio sidebar entry', () => {
+  it('defaults on for older settings even if both other chat entries are hidden', () => {
+    const { result } = sidebarFor({
+      chat: { enabled: true, chat: false, playground: false },
+    })
+    expect(
+      result.current
+        .find((g) => g.id === 'chat')
+        ?.items.map((item) => item.title)
+    ).toEqual(['Creation Studio'])
+  })
+  it('persists admin disablement without affecting other entries or allowing user override', () => {
+    const config = parseSidebarModulesAdmin('{}')
+    expect(config.chat.studio).toBe(true)
+    config.chat.studio = false
+    const { result } = sidebarFor(
+      parseSidebarModulesAdmin(serializeSidebarModulesAdmin(config)),
+      { chat: { studio: true } }
+    )
+    expect(
+      result.current
+        .find((g) => g.id === 'chat')
+        ?.items.map((item) => item.title)
+    ).toEqual(['Playground', 'Chat'])
+  })
+  it('respects a personal opt-out and the section switch', () => {
+    const personal = sidebarFor(undefined, { chat: { studio: false } })
+    expect(
+      personal.result.current
+        .find((g) => g.id === 'chat')
+        ?.items.map((item) => item.title)
+    ).toEqual(['Playground', 'Chat'])
+    const hidden = sidebarFor({ chat: { enabled: false, studio: true } })
+    expect(hidden.result.current.some((g) => g.id === 'chat')).toBe(false)
+  })
+})

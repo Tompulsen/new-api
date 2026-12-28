@@ -66,6 +66,13 @@ export function SidebarModulesCard() {
       description: t('Playground and chat functions'),
       modules: [
         {
+          key: 'studio',
+          title: t('Creation Studio'),
+          description: t(
+            'Open the community studio to chat and generate images and videos.'
+          ),
+        },
+        {
           key: 'playground',
           title: t('Playground'),
           description: t('AI model testing environment'),

@@ -162,7 +162,7 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		assert.Equal(t, "scope", rule.Kind(), key)
 		assert.Equal(t, service.AccessTokenScopeOf(permission), rule.Scope(), key)
 	}
-	for _, key := range []string{"POST /api/community-sso/authorize", "POST /api/studio-sso/authorize"} {
+	for _, key := range []string{"POST /api/community-sso/authorize", "POST /api/studio-sso/launch", "POST /api/studio-sso/authorize"} {
 		rule, ok := middleware.AccessTokenRouteRule(key)
 		require.True(t, ok, key)
 		assert.Equal(t, "session", rule.Kind(), key)

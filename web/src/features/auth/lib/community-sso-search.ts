@@ -19,6 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { z } from 'zod'
 
 export const communitySsoSearchSchema = z.object({
+  launch_id: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
   client_id: z.string(),
   redirect_uri: z.string(),
   response_type: z.literal('code'),
@@ -43,6 +47,8 @@ export const communitySsoSearchSchema = z.object({
 export type CommunitySsoConfig = {
   enabled: boolean
   community_origin: string
+  creation_origin?: string
+  creation_config_error?: boolean
   studio_origin: string
   community_origins?: string[]
   studio_origins?: string[]
@@ -54,6 +60,19 @@ export function communitySsoTargetOrigin(
   config: CommunitySsoConfig
 ): string | undefined {
   if (!config.enabled) return undefined
+  if (search.launch_id) {
+    const origin = config.creation_origin
+    if (
+      config.creation_config_error ||
+      search.scope !== 'chat_session' ||
+      !origin ||
+      search.client_id !== origin ||
+      search.redirect_uri !== `${origin}/api/account/gateway/callback`
+    ) {
+      return undefined
+    }
+    return origin
+  }
   const studio = search.scope === 'chat_session'
   const origins = studio
     ? (config.studio_origins ?? [config.studio_origin])

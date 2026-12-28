@@ -626,6 +626,7 @@ func generateDefaultSidebarConfig(userRole int) string {
 	// 聊天区域 - 所有用户都可以访问
 	defaultConfig["chat"] = map[string]any{
 		"enabled":    true,
+		"studio":     true,
 		"playground": true,
 		"chat":       true,
 	}

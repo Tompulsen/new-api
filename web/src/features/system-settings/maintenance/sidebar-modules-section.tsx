@@ -88,6 +88,12 @@ export function SidebarModulesSection({
     Record<string, { title: string; description: string }>
   > = {
     chat: {
+      studio: {
+        title: t('Creation Studio'),
+        description: t(
+          'Open the community studio to chat and generate images and videos.'
+        ),
+      },
       playground: {
         title: t('Playground'),
         description: t('Experiment with prompts and models in real time.'),

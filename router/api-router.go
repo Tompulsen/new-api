@@ -40,6 +40,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/community-sso/abuse/sources", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), controller.CommunityAbuseSources)
 		apiRouter.POST("/community-sso/abuse/policy", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunityAbusePolicy)
 		apiRouter.GET("/community-sso/config", middleware.DisableCache(), controller.CommunitySSOConfig)
+		apiRouter.POST("/studio-sso/launch", middleware.UserAuth(), middleware.UserCriticalRateLimit("studio-launch"), middleware.DisableCache(), anonymousRequestBodyLimit, controller.StudioSSOLaunch)
 		apiRouter.POST("/studio-sso/authorize", middleware.UserAuth(), middleware.UserCriticalRateLimit("studio-sso"), middleware.DisableCache(), anonymousRequestBodyLimit, controller.StudioSSOAuthorize)
 		apiRouter.POST("/studio-sso/token", middleware.CommunitySSOExchangeRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.StudioSSOToken)
 		apiRouter.POST("/community-sso/authorize", middleware.UserAuth(), middleware.UserCriticalRateLimit("community-sso"), middleware.DisableCache(), anonymousRequestBodyLimit, controller.CommunitySSOAuthorize)

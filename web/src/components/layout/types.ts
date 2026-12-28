@@ -66,7 +66,11 @@ export type NavChatPresets = BaseNavItem & {
 /**
  * Navigation item union type
  */
-export type NavItem = NavCollapsible | NavLink | NavChatPresets
+export type NavItem =
+  | NavCollapsible
+  | NavLink
+  | NavChatPresets
+  | (BaseNavItem & { type: 'studio'; url?: never; items?: never })
 
 /**
  * Navigation group type - a group of navigation items in sidebar

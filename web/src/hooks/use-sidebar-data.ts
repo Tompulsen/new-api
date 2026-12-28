@@ -59,6 +59,10 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         title: t('Chat'),
         items: [
           {
+            title: t('Creation Studio'),
+            type: 'studio',
+          },
+          {
             title: t('Playground'),
             url: '/playground',
             icon: FlaskConical,

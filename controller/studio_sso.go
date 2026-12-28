@@ -14,9 +14,52 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Bind the native community grant to its exact callback. A legacy studio
+// on the same host must not be able to exchange it, or vice versa.
+func studioGrantAudience(origin, redirect string) string {
+	if origin == "" {
+		return ""
+	}
+	if origin == communitySSOOrigin() && redirect == origin+"/api/account/gateway/callback" {
+		return redirect
+	}
+	if slices.Contains(ssoOrigins("STUDIO_SSO"), origin) && redirect == origin+"/api/new-api/community/callback" {
+		return origin
+	}
+	return ""
+}
+
+func StudioSSOLaunch(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if !middleware.IsAllowedSessionCookieOrigin(c.Request) {
+		communitySSOError(c, 403, "invalid_request")
+		return
+	}
+	var request struct {
+		Subject string `json:"expected_subject"`
+	}
+	origin := communitySSOOrigin()
+	if origin == "" || c.ShouldBindJSON(&request) != nil {
+		communitySSOError(c, 400, "invalid_request")
+		return
+	}
+	identity, ok := middleware.GetSessionAuthIdentity(c)
+	if !ok || identity.UserID <= 0 || request.Subject != strconv.Itoa(identity.UserID) || strings.HasPrefix(identity.SessionID, "pat:") {
+		communitySSOError(c, 403, "account_mismatch")
+		return
+	}
+	launch, err := model.CreateStudioLaunch(model.AuthSessionIdentity(identity), origin+"/api/account/gateway/callback")
+	if err != nil {
+		communitySSOError(c, 401, "login_required")
+		return
+	}
+	c.JSON(200, gin.H{"success": true, "data": gin.H{"creation_origin": origin, "launch_id": launch}})
+}
+
 func StudioSSOAuthorize(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	var request struct {
+		LaunchID     string `json:"launch_id"`
 		ClientID     string `json:"client_id"`
 		RedirectURI  string `json:"redirect_uri"`
 		ResponseType string `json:"response_type"`
@@ -30,8 +73,8 @@ func StudioSSOAuthorize(c *gin.Context) {
 		communitySSOError(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	origin := request.ClientID
-	if !slices.Contains(ssoOrigins("STUDIO_SSO"), origin) || request.RedirectURI != origin+"/api/new-api/community/callback" || request.ResponseType != "code" || request.Scope != "chat_session" || request.Method != "S256" || !communitySSOOpaque.MatchString(request.State) || !communitySSOOpaque.MatchString(request.Challenge) {
+	audience := studioGrantAudience(request.ClientID, request.RedirectURI)
+	if audience == "" || request.ResponseType != "code" || request.Scope != "chat_session" || request.Method != "S256" || !communitySSOOpaque.MatchString(request.State) || !communitySSOOpaque.MatchString(request.Challenge) {
 		communitySSOError(c, 400, "invalid_request")
 		return
 	}
@@ -41,12 +84,25 @@ func StudioSSOAuthorize(c *gin.Context) {
 		communitySSOError(c, 403, "account_mismatch")
 		return
 	}
-	code, err := model.CreateStudioGrant(model.AuthSessionIdentity(identity), origin, request.Challenge, expected)
+	var code string
+	if audience == request.RedirectURI {
+		code, err = model.CreateStudioGrantFromLaunch(model.AuthSessionIdentity(identity), audience, request.Challenge, expected, request.LaunchID)
+		if err != nil {
+			communitySSOError(c, 400, "invalid_launch")
+			return
+		}
+	} else {
+		if request.LaunchID != "" {
+			communitySSOError(c, 400, "invalid_request")
+			return
+		}
+		code, err = model.CreateStudioGrant(model.AuthSessionIdentity(identity), audience, request.Challenge, expected)
+	}
 	if err != nil {
 		communitySSOError(c, 401, "login_required")
 		return
 	}
-	c.JSON(200, gin.H{"redirect_uri": origin + "/api/new-api/community/callback?" + url.Values{"code": {code}, "state": {request.State}}.Encode()})
+	c.JSON(200, gin.H{"redirect_uri": request.RedirectURI + "?" + url.Values{"code": {code}, "state": {request.State}}.Encode()})
 }
 
 func StudioSSOToken(c *gin.Context) {
@@ -73,8 +129,8 @@ func StudioSSOToken(c *gin.Context) {
 		communitySSOError(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	origin := request.ClientID
-	if !slices.Contains(ssoOrigins("STUDIO_SSO"), origin) || request.GrantType != "authorization_code" || request.RedirectURI != origin+"/api/new-api/community/callback" {
+	audience := studioGrantAudience(request.ClientID, request.RedirectURI)
+	if audience == "" || request.GrantType != "authorization_code" {
 		communitySSOError(c, 400, "invalid_request")
 		return
 	}
@@ -83,7 +139,7 @@ func StudioSSOToken(c *gin.Context) {
 		communitySSOError(c, 400, "invalid_request")
 		return
 	}
-	bundle, user, err := service.ExchangeStudioLogin(request.Code, origin, request.Verifier, expected, c.ClientIP(), c.Request.UserAgent())
+	bundle, user, err := service.ExchangeStudioLogin(request.Code, audience, request.Verifier, expected, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		communitySSOError(c, 400, "invalid_grant")
 		return

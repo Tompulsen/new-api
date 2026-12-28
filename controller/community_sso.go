@@ -56,7 +56,18 @@ func communitySSOError(c *gin.Context, status int, reason string) {
 func CommunitySSOConfig(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	origin := communitySSOOrigin()
-	c.JSON(http.StatusOK, gin.H{"enabled": len(ssoOrigins("COMMUNITY_SSO")) > 0, "community_origin": origin, "studio_origin": ssoOrigin("STUDIO_SSO_ORIGIN"), "community_origins": ssoOrigins("COMMUNITY_SSO"), "studio_origins": ssoOrigins("STUDIO_SSO"), "qxchat_origins": ssoOrigins("QXCHAT_SSO")})
+	origins := ssoOrigins("COMMUNITY_SSO")
+	configured := strings.TrimSpace(os.Getenv("COMMUNITY_SSO_ORIGIN")) != "" || strings.TrimSpace(os.Getenv("COMMUNITY_SSO_ALLOWED_ORIGINS")) != ""
+	c.JSON(http.StatusOK, gin.H{
+		"enabled":               len(origins) > 0,
+		"community_origin":      origin,
+		"creation_origin":       origin,
+		"creation_config_error": origin == "" && configured,
+		"studio_origin":         ssoOrigin("STUDIO_SSO_ORIGIN"),
+		"community_origins":     origins,
+		"studio_origins":        ssoOrigins("STUDIO_SSO"),
+		"qxchat_origins":        ssoOrigins("QXCHAT_SSO"),
+	})
 }
 
 func CommunitySSOAuthorize(c *gin.Context) {

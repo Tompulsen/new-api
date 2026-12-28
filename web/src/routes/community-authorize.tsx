@@ -23,7 +23,7 @@ import {
   useLocation,
   useNavigate,
 } from '@tanstack/react-router'
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
@@ -36,6 +36,7 @@ import {
   communitySsoCallback,
   type CommunitySsoConfig,
 } from '@/features/auth/lib/community-sso-search'
+import { consumeWebLaunch } from '@/features/auth/lib/web-launch'
 import { getQXChatIdentity } from '@/features/auth/qxchat'
 import { api, resolveAuthentication } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
@@ -110,7 +111,7 @@ function CommunityAuthorize() {
   let continueText = t('Continue with this account')
   if (independent) continueText = t('Continue with this separate profile')
   if (busy) continueText = t('Continuing…')
-  async function authorize() {
+  const authorize = useCallback(async () => {
     if (!canContinue || busy) return
     setBusy(true)
     setFailed(false)
@@ -120,11 +121,43 @@ function CommunityAuthorize() {
         search,
         { skipErrorHandler: true }
       )
-      window.location.assign(communitySsoCallback(data.redirect_uri, search))
+      const callback = communitySsoCallback(data.redirect_uri, search)
+      if (search.launch_id) window.location.replace(callback)
+      else window.location.assign(callback)
     } catch {
       setFailed(true)
       setBusy(false)
     }
+  }, [busy, canContinue, search, studio])
+  const started = useRef(false)
+  useEffect(() => {
+    if (
+      !studio ||
+      !search.launch_id ||
+      !canContinue ||
+      !targetOrigin ||
+      !user ||
+      started.current
+    ) {
+      return
+    }
+    started.current = true
+    if (!consumeWebLaunch(search.launch_id, targetOrigin, String(user.id))) {
+      setFailed(true)
+      return
+    }
+    void authorize()
+  }, [studio, search.launch_id, canContinue, targetOrigin, user, authorize])
+  if (studio && search.launch_id && accountMatches && valid) {
+    return (
+      <main className='flex min-h-svh items-center justify-center'>
+        {failed ? (
+          <ErrorState title={t('Login failed')} />
+        ) : (
+          <LoadingState message={t('Continuing…')} />
+        )}
+      </main>
+    )
   }
   return (
     <main className='bg-background text-foreground flex min-h-svh items-center justify-center px-5 py-12'>

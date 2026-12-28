@@ -39,6 +39,7 @@ type SidebarModulesUserConfig = SidebarModulesAdminConfig | null
 const DEFAULT_SIDEBAR_MODULES: SidebarModulesAdminConfig = {
   chat: {
     enabled: true,
+    studio: true,
     playground: true,
     chat: true,
   },
@@ -203,16 +204,19 @@ function isNavItemVisible(
   adminConfig: SidebarModulesAdminConfig,
   userConfig: SidebarModulesUserConfig
 ): boolean {
-  // Handle dynamic chat presets type — also runs the admin × user AND gate
-  if ('type' in item && item.type === 'chat-presets') {
+  // Both entries launch dynamically and have independent visibility settings.
+  if (item.type === 'studio' || item.type === 'chat-presets') {
+    const moduleKey = item.type === 'studio' ? 'studio' : 'chat'
     const adminChat = adminConfig.chat
-    const adminAllowed = Boolean(adminChat?.enabled && adminChat.chat === true)
+    const adminAllowed = Boolean(
+      adminChat?.enabled && adminChat[moduleKey] === true
+    )
     if (!adminAllowed) return false
     if (!userConfig) return true
     const userChat = userConfig.chat
     if (!userChat) return true
     if (userChat.enabled === false) return false
-    return userChat.chat !== false
+    return userChat[moduleKey] !== false
   }
 
   // Handle direct link type

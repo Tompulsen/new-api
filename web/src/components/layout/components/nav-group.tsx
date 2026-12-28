@@ -55,6 +55,7 @@ import type {
   NavGroup as NavGroupProps,
 } from '../types'
 import { ChatPresetsItem } from './chat-presets-item'
+import { CommunityStudioItem } from './community-studio-item'
 
 /**
  * Sidebar navigation group component
@@ -73,6 +74,9 @@ export function NavGroup({ title, items }: NavGroupProps) {
         {items.map((item) => {
           const key = `${item.title}-${item.url || item.type}`
 
+          if (item.type === 'studio') {
+            return <CommunityStudioItem key={key} label={item.title} />
+          }
           // Special handling: dynamic chat presets list
           if (item.type === 'chat-presets') {
             return <ChatPresetsItem key={key} item={item as NavChatPresets} />
