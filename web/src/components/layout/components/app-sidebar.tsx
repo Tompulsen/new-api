@@ -16,7 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useLocation } from '@tanstack/react-router'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { useState } from 'react'
 
 import { Sidebar, SidebarContent, SidebarRail } from '@/components/ui/sidebar'
 import { useLayout } from '@/context/layout-provider'
@@ -47,6 +49,8 @@ export function AppSidebar() {
   const { collapsible, variant } = useLayout()
   const { key, view, navGroups } = useSidebarView()
   const shouldReduce = useReducedMotion()
+  const href = useLocation({ select: (location) => location.href })
+  const [studioPending, setStudioPending] = useState(false)
 
   return (
     <Sidebar collapsible={collapsible} variant={variant}>
@@ -65,7 +69,12 @@ export function AppSidebar() {
             className='flex flex-col'
           >
             {navGroups.map((props) => (
-              <NavGroup key={props.id || props.title} {...props} />
+              <NavGroup
+                key={props.id || props.title}
+                {...props}
+                href={studioPending ? '' : href}
+                onStudioPendingChange={setStudioPending}
+              />
             ))}
           </motion.div>
         </AnimatePresence>

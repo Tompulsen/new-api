@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Link, useLocation } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { ChevronRight } from 'lucide-react'
 import { type ReactNode, useState, useEffect } from 'react'
 
@@ -61,9 +61,16 @@ import { CommunityStudioItem } from './community-studio-item'
  * Sidebar navigation group component
  * Renders a group of navigation items, supporting regular links and collapsible submenus
  */
-export function NavGroup({ title, items }: NavGroupProps) {
+export function NavGroup({
+  title,
+  items,
+  href,
+  onStudioPendingChange,
+}: NavGroupProps & {
+  href: string
+  onStudioPendingChange: (pending: boolean) => void
+}) {
   const { state, isMobile } = useSidebar()
-  const href = useLocation({ select: (location) => location.href })
 
   return (
     <SidebarGroup className='px-2 py-1'>
@@ -75,11 +82,23 @@ export function NavGroup({ title, items }: NavGroupProps) {
           const key = `${item.title}-${item.url || item.type}`
 
           if (item.type === 'studio') {
-            return <CommunityStudioItem key={key} label={item.title} />
+            return (
+              <CommunityStudioItem
+                key={key}
+                label={item.title}
+                onPendingChange={onStudioPendingChange}
+              />
+            )
           }
           // Special handling: dynamic chat presets list
           if (item.type === 'chat-presets') {
-            return <ChatPresetsItem key={key} item={item as NavChatPresets} />
+            return (
+              <ChatPresetsItem
+                key={key}
+                item={item as NavChatPresets}
+                href={href}
+              />
+            )
           }
 
           // If no sub-items, render regular link

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { Sparkles } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal, preconnect } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import LoadingBar, { type LoadingBarRef } from 'react-top-loading-bar'
@@ -32,9 +32,20 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { prepareStudio } from './studio-channel'
 
-export function CommunityStudioItem({ label }: { label: string }) {
+export function CommunityStudioItem({
+  label,
+  onPendingChange,
+}: {
+  label: string
+  onPendingChange?: (pending: boolean) => void
+}) {
   const { t } = useTranslation()
   const [busy, setBusy] = useState(false)
+  useLayoutEffect(() => {
+    if (!busy || !onPendingChange) return
+    onPendingChange(true)
+    return () => onPendingChange(false)
+  }, [busy, onPendingChange])
   const progress = useRef<LoadingBarRef>(null)
   const frame = useRef<HTMLIFrameElement>(null)
   const ready = useRef(false)
