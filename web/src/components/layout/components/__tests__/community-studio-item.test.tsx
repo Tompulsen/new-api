@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -83,6 +90,46 @@ async function renderStudio(origin: string, configError = false) {
   )
   return client
 }
+
+it('recovers from a stalled launch and ignores its late response after retry', async () => {
+  const client = await renderStudio(origin)
+  const button = await screen.findByRole('button', { name: 'Creation Studio' })
+  const assign = mockNavigation()
+  let release!: () => void
+  vi.spyOn(api, 'post')
+    .mockResolvedValue(success)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(success)
+        })
+    )
+  const hint = vi.spyOn(toast, 'message').mockReturnValue('opening')
+  const dismiss = vi.spyOn(toast, 'dismiss')
+  const error = vi.spyOn(toast, 'error').mockReturnValue('error')
+  vi.useFakeTimers()
+  try {
+    fireEvent.click(button)
+    expect(button).toHaveAttribute('aria-busy', 'true')
+    await act(() => vi.advanceTimersByTimeAsync(2999))
+    expect(hint).not.toHaveBeenCalled()
+    await act(() => vi.advanceTimersByTimeAsync(1))
+    expect(hint).toHaveBeenCalledTimes(1)
+    await act(() => vi.advanceTimersByTimeAsync(17000))
+    expect(dismiss).toHaveBeenCalledWith('opening')
+    expect(error).toHaveBeenCalledOnce()
+    expect(button).toHaveAttribute('aria-busy', 'false')
+    await act(async () => {
+      fireEvent.click(button)
+    })
+    expect(assign).toHaveBeenCalledOnce()
+    await act(async () => release())
+    expect(assign).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+    client.clear()
+  }
+})
 
 it('uses the server-issued launch exactly once for a double click and binds the active tab', async () => {
   const client = await renderStudio(origin)

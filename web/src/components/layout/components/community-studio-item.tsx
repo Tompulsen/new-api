@@ -17,9 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Loader2, Sparkles } from 'lucide-react'
+import { Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { createPortal, preconnect } from 'react-dom'
 import { useTranslation } from 'react-i18next'
+import LoadingBar, { type LoadingBarRef } from 'react-top-loading-bar'
 import { toast } from 'sonner'
 
 import { SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
@@ -33,6 +35,7 @@ import { prepareStudio } from './studio-channel'
 export function CommunityStudioItem({ label }: { label: string }) {
   const { t } = useTranslation()
   const [busy, setBusy] = useState(false)
+  const progress = useRef<LoadingBarRef>(null)
   const frame = useRef<HTMLIFrameElement>(null)
   const ready = useRef(false)
   const active = useRef<ReturnType<typeof prepareStudio> | null>(null)
@@ -73,27 +76,74 @@ export function CommunityStudioItem({ label }: { label: string }) {
         ready.current = true
       }
     }
+    function onShow(event: PageTransitionEvent) {
+      if (event.persisted) reset()
+    }
     window.addEventListener('message', onReady)
-    window.addEventListener('pageshow', reset)
+    window.addEventListener('pageshow', onShow)
     return () => {
       window.removeEventListener('message', onReady)
-      window.removeEventListener('pageshow', reset)
+      window.removeEventListener('pageshow', onShow)
       ready.current = false
       reset()
     }
   }, [origin, userId])
+  useEffect(() => {
+    if (!busy) return
+    const current = attempt.current
+    let notice: string | number | undefined
+    const bar = setTimeout(() => progress.current?.continuousStart(), 150)
+    const hint = setTimeout(() => {
+      notice = toast.message(t('Opening Creation Studio…'), {
+        duration: Infinity,
+      })
+    }, 3000)
+    const timeout = setTimeout(() => {
+      if (current !== attempt.current) return
+      reset()
+      toast.error(t('Could not continue. Please try again.'))
+    }, 20000)
+    return () => {
+      clearTimeout(bar)
+      clearTimeout(hint)
+      clearTimeout(timeout)
+      if (notice !== undefined) toast.dismiss(notice)
+    }
+  }, [busy, t])
   if (
     !userId ||
     (!data?.creation_config_error && !origin?.startsWith('https://'))
   ) {
     return null
   }
+  const canWarm =
+    origin &&
+    URL.canParse(origin) &&
+    new URL(origin).origin === origin &&
+    origin !== window.location.origin &&
+    !data?.creation_config_error
+  function warm() {
+    if (canWarm && origin) preconnect(origin)
+  }
   return (
     <SidebarMenuItem>
+      {busy &&
+        createPortal(
+          <LoadingBar
+            ref={progress}
+            color='#2563eb'
+            height={2}
+            shadow={false}
+          />,
+          document.body
+        )}
       <SidebarMenuButton
         tooltip={label}
-        disabled={busy}
+        isActive={busy}
+        className='aria-busy:bg-blue-500/10 aria-busy:text-blue-600 dark:aria-busy:text-blue-400'
         aria-busy={busy}
+        onPointerEnter={warm}
+        onFocus={warm}
         onClick={async () => {
           if (busy) return
           if (data?.creation_config_error || !origin) {
@@ -150,33 +200,25 @@ export function CommunityStudioItem({ label }: { label: string }) {
           } catch {
             if (current !== attempt.current) return
             reset()
-            toast.error(t('Login failed'))
+            toast.error(t('Could not continue. Please try again.'))
           }
         }}
       >
-        {busy ? (
-          <Loader2 className='shrink-0 animate-spin' />
-        ) : (
-          <Sparkles className='shrink-0' />
-        )}
+        <Sparkles className='shrink-0' />
         <span className='min-w-0 flex-1 truncate'>{label}</span>
       </SidebarMenuButton>
-      {origin &&
-        URL.canParse(origin) &&
-        new URL(origin).origin === origin &&
-        origin !== window.location.origin &&
-        !data?.creation_config_error && (
-          <iframe
-            key={`${origin}:${userId}:${version}`}
-            title={label}
-            ref={frame}
-            hidden
-            referrerPolicy='no-referrer'
-            // oxlint-disable-next-line react/iframe-missing-sandbox -- Cross-origin only; the bridge needs its own cookies and tab storage.
-            sandbox='allow-scripts allow-same-origin'
-            src={`${origin}/studio-entry.html`}
-          />
-        )}
+      {canWarm && (
+        <iframe
+          key={`${origin}:${userId}:${version}`}
+          title={label}
+          ref={frame}
+          hidden
+          referrerPolicy='no-referrer'
+          // oxlint-disable-next-line react/iframe-missing-sandbox -- Cross-origin only; the bridge needs its own cookies and tab storage.
+          sandbox='allow-scripts allow-same-origin'
+          src={`${origin}/studio-entry.html`}
+        />
+      )}
     </SidebarMenuItem>
   )
 }
