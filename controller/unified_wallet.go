@@ -17,6 +17,7 @@ import (
 )
 
 func RegisterUnifiedWalletRoutes(api *gin.RouterGroup) {
+	api.POST("/qxchat/wallet/local", middleware.QXChatWalletProof(), qxLocalWallet)
 	api.POST("/qxchat/wallet/reservations/status", middleware.QXChatWalletProof(), getQXChatWalletReservationStatus)
 	api.GET("/user/self/wallet", middleware.UserAuth(), middleware.DisableCache(), getUnifiedWallet)
 	api.GET("/user/self/wallet/lots", middleware.UserAuth(), middleware.DisableCache(), getUnifiedWalletLots)
@@ -96,6 +97,24 @@ func getQXChatWalletReservationStatus(c *gin.Context) {
 		walletAPIError(c, err)
 		return
 	}
+	writeQXWalletResult(c, result)
+}
+
+func qxLocalWallet(c *gin.Context) {
+	var request model.QXLocalRequest
+	if common.UnmarshalBodyReusable(c, &request) != nil {
+		walletAPIError(c, model.ErrWalletConflict)
+		return
+	}
+	result, err := model.QXLocalWallet(c.Request.Context(), request)
+	if err != nil {
+		walletAPIError(c, err)
+		return
+	}
+	writeQXWalletResult(c, result)
+}
+
+func writeQXWalletResult(c *gin.Context, result any) {
 	body, err := common.Marshal(result)
 	if err != nil {
 		walletAPIError(c, err)

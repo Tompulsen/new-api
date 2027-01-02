@@ -231,6 +231,8 @@ func takeWalletQuota(tx *gorm.DB, account *UnifiedWalletAccount, operation, mode
 	kinds := []string{WalletPaid}
 	if mode == WalletCommunity {
 		kinds = []string{WalletCharity, WalletQXChat, WalletPaid}
+	} else if mode == qxLocalMode {
+		kinds = []string{WalletCharity, WalletPaid}
 	}
 	for _, kind := range kinds {
 		if remaining == 0 {
@@ -283,7 +285,7 @@ func takeWalletQuota(tx *gorm.DB, account *UnifiedWalletAccount, operation, mode
 			}
 		}
 	}
-	if mode == WalletCommunity && remaining > 0 && account.LegacyQuota > 0 {
+	if (mode == WalletCommunity || mode == qxLocalMode) && remaining > 0 && account.LegacyQuota > 0 {
 		take := min(remaining, account.LegacyQuota)
 		account.LegacyQuota -= take
 		remaining -= take
